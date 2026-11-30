@@ -84,7 +84,14 @@ type Session struct {
 	LockDraft    string
 	LockFocus    bool
 
-	// Inline WordNet + OED dictionary lookup state.
+	// Unified Right-Pane Details state: hosts Spelling, Grammar, Linear, N-gram,
+	// Structure, Definitions, Diagnostics, and Seams as nested, switchable tabs
+	// that open uniformly in the right pane and close together or per-tab.
+	DetailActive   string   // "", "spelling", "grammar", "linear", "ngram", "structure", "definitions", "diagnostics", "seams"
+	DetailTabs     []string // open switchable detail tabs in order
+	DetailExpanded bool     // true = expand Details panel over full right pane
+
+	// Inline WordNet + OED dictionary lookup state (rendered in the "definitions" detail tab).
 	DefOpen        bool
 	DefQuery       string
 	DefDraft       string
@@ -1657,7 +1664,7 @@ func (s *Session) DefineWord(word, lemma, ptbPOS string) {
 	if s.DefTab == "" {
 		s.DefTab = "both"
 	}
-	s.DefOpen = true
+	s.OpenDetail("definitions")
 	s.DefShowAllOED = false
 
 	// Build quick-jump word chips when defining a multi-word phrase; preserve
@@ -1769,30 +1776,182 @@ func (s *Session) DefineCurrent() {
 	case s.Plan != nil && s.DiagramSlot >= 0 && s.DiagramSlot < len(s.Plan.Slots):
 		s.DefineSlot(s.DiagramSlot)
 	default:
-		s.DefOpen = true
+		s.OpenDetail("definitions")
 		if s.DefTab == "" {
 			s.DefTab = "both"
 		}
 	}
 }
 
-// ToggleDefOpen shows or hides the inline WordNet + OED definition panel.
+// ToggleDefOpen shows or hides the Definitions tab in the Unified Details pane.
 func (s *Session) ToggleDefOpen() {
-	if s.DefOpen {
-		s.CloseDefinitions()
+	if s.DetailActive == "definitions" {
+		s.CloseDetailTab("definitions")
 		return
 	}
 	if s.DefQuery != "" {
-		s.DefOpen = true
+		s.OpenDetail("definitions")
 		return
 	}
 	s.DefineCurrent()
 }
 
-// CloseDefinitions closes the inline WordNet + OED definition panel.
+// CloseDefinitions closes the Definitions tab cleanly.
 func (s *Session) CloseDefinitions() {
+	s.CloseDetailTab("definitions")
+}
+
+// OpenDetail opens (or focuses) kind in the unified right-pane Details panel,
+// preserving any other open tabs so the user can switch freely between them.
+func (s *Session) OpenDetail(kind string) {
+	if kind == "" {
+		return
+	}
+	found := false
+	for _, t := range s.DetailTabs {
+		if t == kind {
+			found = true
+			break
+		}
+	}
+	if !found {
+		s.DetailTabs = append(s.DetailTabs, kind)
+	}
+	s.DetailActive = kind
+	s.DefOpen = s.HasDetailTab("definitions")
+	if kind != "definitions" {
+		s.DefFocus = false
+	}
+}
+
+// ToggleDetail opens kind if not currently active, or closes that tab if active.
+func (s *Session) ToggleDetail(kind string) {
+	if s.DetailActive == kind {
+		s.CloseDetailTab(kind)
+		return
+	}
+	s.OpenDetail(kind)
+}
+
+// HasDetailTab reports whether kind is currently open in the Details tab strip.
+func (s *Session) HasDetailTab(kind string) bool {
+	for _, t := range s.DetailTabs {
+		if t == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// CloseDetailTab closes one tab from the unified Details panel and switches
+// focus to the previous open tab (or collapses the panel if none remain).
+func (s *Session) CloseDetailTab(kind string) {
+	idx := -1
+	for i, t := range s.DetailTabs {
+		if t == kind {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		s.DetailTabs = append(s.DetailTabs[:idx], s.DetailTabs[idx+1:]...)
+	}
+	if s.DetailActive == kind {
+		if len(s.DetailTabs) > 0 {
+			nextIdx := idx - 1
+			if nextIdx < 0 {
+				nextIdx = 0
+			}
+			if nextIdx >= len(s.DetailTabs) {
+				nextIdx = len(s.DetailTabs) - 1
+			}
+			s.DetailActive = s.DetailTabs[nextIdx]
+		} else {
+			s.DetailActive = ""
+			s.DetailExpanded = false
+		}
+	}
+	s.DefOpen = s.HasDetailTab("definitions")
+	if s.DetailActive != "definitions" {
+		s.DefFocus = false
+	}
+}
+
+// CloseAllDetails uniformly closes the entire right-pane Details panel.
+func (s *Session) CloseAllDetails() {
+	s.DetailTabs = nil
+	s.DetailActive = ""
+	s.DetailExpanded = false
 	s.DefOpen = false
 	s.DefFocus = false
+}
+
+// FixGrammar applies a 1-click mechanical grammar replacement to the active
+// sentence, logs a fix_grammar node, and recomposes.
+func (s *Session) FixGrammar(find, repl string) {
+	if s.Plan == nil || find == "" || repl == "" {
+		return
+	}
+	_, st := s.ActiveSentence()
+	if st == nil {
+		return
+	}
+	idx := strings.Index(s.Plan.ActiveText, find)
+	if idx < 0 {
+		return
+	}
+	updated := s.Plan.ActiveText[:idx] + repl + s.Plan.ActiveText[idx+len(find):]
+	if updated == s.Plan.ActiveText {
+		return
+	}
+	_, _ = s.Store.Append(DecisionNode{
+		BlockID:   s.Plan.BlockID,
+		SentID:    s.Plan.SentID,
+		Pass:      s.PassNum,
+		Direction: string(s.Dir),
+		Action:    "fix_grammar",
+		Text:      updated,
+		StructID:  "as_is",
+		WordSwaps: map[int]string{},
+		Locks:     st.Locks,
+		Note:      fmt.Sprintf("Grammar %q -> %q", find, repl),
+	})
+	s.StatusMsg = fmt.Sprintf("Fixed grammar %q → %q.", find, repl)
+	s.refreshParagraph()
+}
+
+// IgnoreSpellingWord accepts word into the session spell-checker dictionary and
+// immediately refreshes sentence feedback.
+func (s *Session) IgnoreSpellingWord(word string) {
+	if s.Engine == nil || s.Engine.Spell == nil || strings.TrimSpace(word) == "" {
+		return
+	}
+	s.Engine.Spell.AddWords([]string{word})
+	s.StatusMsg = fmt.Sprintf("Added %q to session spelling dictionary.", word)
+	s.refreshParagraph()
+}
+
+// SelectWordByText finds the first unlocked slot matching word in the active
+// sentence and selects it in the Word Lattice for immediate swapping.
+func (s *Session) SelectWordByText(word string) bool {
+	if s.Plan == nil {
+		return false
+	}
+	want := strings.ToLower(strings.Trim(word, ".,;:!?\"'()[]{}"))
+	if want == "" {
+		return false
+	}
+	for i, sl := range s.Plan.Slots {
+		if sl.Locked {
+			continue
+		}
+		got := strings.ToLower(strings.Trim(sl.Text, ".,;:!?\"'()[]{}"))
+		if got == want {
+			s.SelectSingleSlot(i)
+			return true
+		}
+	}
+	return false
 }
 
 // UpdateRewriteDraft updates the Manual Rewrite editor buffer and live-scores

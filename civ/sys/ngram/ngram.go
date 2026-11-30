@@ -43,11 +43,114 @@ type phraseHit struct {
 
 // Score summarizes period fit and collocation fluency for a sentence.
 type Score struct {
-	MeanLogFreq   float64  `json:"mean_log_freq"`
-	RareWords     int      `json:"rare_words"`
-	RareWordList  []string `json:"rare_word_list,omitempty"`
-	CollocScore   float64  `json:"colloc_score"`
-	PeriodFit     float64  `json:"period_fit"` // 0..100
+	MeanLogFreq  float64  `json:"mean_log_freq"`
+	RareWords    int      `json:"rare_words"`
+	RareWordList []string `json:"rare_word_list,omitempty"`
+	CollocScore  float64  `json:"colloc_score"`
+	PeriodFit    float64  `json:"period_fit"` // 0..100
+}
+
+// WordStat records one content word's 1850-1950 frequency per million.
+type WordStat struct {
+	Word string  `json:"word"`
+	Rate float64 `json:"rate"` // per million words
+	Rare bool    `json:"rare"` // Rate < 0.25/M
+}
+
+// BigramStat records one adjacent word pair's reference-corpus log2 probability.
+type BigramStat struct {
+	Left    string  `json:"left"`
+	Right   string  `json:"right"`
+	LogProb float64 `json:"log_prob"`
+}
+
+// Detail holds per-word rates, rare words, and weakest bigrams for interactive
+// inspection when the user clicks the N-gram score card.
+type Detail struct {
+	Score       Score        `json:"score"`
+	Words       []WordStat   `json:"words,omitempty"`
+	Rare        []WordStat   `json:"rare,omitempty"`
+	WeakBigrams []BigramStat `json:"weak_bigrams,omitempty"`
+}
+
+// Detail computes full per-word 1850-1950 frequency stats and weakest bigram
+// collocations for text on demand (kept separate from ScoreSentence so bulk
+// candidate scoring stays allocation-free).
+func (m *Model) Detail(text string) Detail {
+	if strings.Contains(text, "’") {
+		text = strings.ReplaceAll(text, "’", "'")
+	}
+	d := Detail{Score: m.ScoreSentence(text)}
+	if text == "" {
+		return d
+	}
+	var toks []string
+	n := len(text)
+	for i := 0; i < n; {
+		for i < n && !isASCIILetter(text[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		i++
+		for i < n && (isASCIILetter(text[i]) || ((text[i] == '\'' || text[i] == '-') && i+1 < n && isASCIILetter(text[i+1]))) {
+			i++
+		}
+		toks = append(toks, text[start:i])
+	}
+
+	seenW := map[string]bool{}
+	for _, raw := range toks {
+		if len(raw) <= 2 {
+			continue
+		}
+		lw := strings.ToLower(raw)
+		if seenW[lw] {
+			continue
+		}
+		seenW[lw] = true
+		r := m.WordRate(raw)
+		ws := WordStat{Word: raw, Rate: r, Rare: r < 0.25}
+		d.Words = append(d.Words, ws)
+		if ws.Rare {
+			d.Rare = append(d.Rare, ws)
+		}
+	}
+	sort.Slice(d.Words, func(i, j int) bool {
+		if d.Words[i].Rate != d.Words[j].Rate {
+			return d.Words[i].Rate < d.Words[j].Rate
+		}
+		return strings.ToLower(d.Words[i].Word) < strings.ToLower(d.Words[j].Word)
+	})
+	sort.Slice(d.Rare, func(i, j int) bool {
+		if d.Rare[i].Rate != d.Rare[j].Rate {
+			return d.Rare[i].Rate < d.Rare[j].Rate
+		}
+		return strings.ToLower(d.Rare[i].Word) < strings.ToLower(d.Rare[j].Word)
+	})
+
+	var bigs []BigramStat
+	seenBi := map[string]bool{}
+	for i := 0; i+1 < len(toks); i++ {
+		l, r := strings.ToLower(toks[i]), strings.ToLower(toks[i+1])
+		k := l + " " + r
+		if seenBi[k] {
+			continue
+		}
+		seenBi[k] = true
+		lp := m.BigramLogProb(l, r)
+		bigs = append(bigs, BigramStat{Left: toks[i], Right: toks[i+1], LogProb: lp})
+	}
+	sort.Slice(bigs, func(i, j int) bool {
+		return bigs[i].LogProb < bigs[j].LogProb
+	})
+	if len(bigs) > 6 {
+		bigs = bigs[:6]
+	}
+	d.WeakBigrams = bigs
+	return d
 }
 
 // NewEmpty returns an empty ngram Model (usable in tests or before async load).
@@ -348,24 +451,85 @@ var wildcardStop = map[string]bool{
 }
 
 // WordRate returns the 1850-1950 frequency per million words (falling back to
-// reference corpus rate when the Google unigram table isn't loaded).
+// reference corpus rate when the Google unigram table isn't loaded). Handles
+// Google Books tokenization quirks: "cannot" -> "can", possessives ("horse's"),
+// contractions ("don't"), and hyphenated compounds ("well-built").
 func (m *Model) WordRate(word string) float64 {
 	if m == nil {
 		return 10.0
 	}
-	lw := strings.ToLower(strings.Trim(word, ".,;:!?\"'()"))
+	lw := strings.ToLower(strings.Trim(word, ".,;:!?\"'()[]{}«»“”‘’"))
+	lw = strings.ReplaceAll(lw, "’", "'")
+	if lw == "" {
+		return 10.0
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.loaded {
-		if v, ok := m.unigrams[lw]; ok {
-			return v
-		}
-		return 0
+		return m.lookupUnigramLocked(lw)
 	}
+	// Before Google unigrams finish background loading, avoid false "rare" flags
+	// on ordinary English words absent from the small 14-treatise ref corpus.
 	if m.refTotalToks > 0 {
-		return float64(m.refUniHash[vec.HashWord(lw)]) / float64(m.refTotalToks) * 1e6
+		if c := m.refUniHash[vec.HashWord(lw)]; c > 0 {
+			return float64(c) / float64(m.refTotalToks) * 1e6
+		}
 	}
 	return 10.0
+}
+
+func (m *Model) lookupUnigramLocked(lw string) float64 {
+	if lw == "cannot" {
+		lw = "can"
+	}
+	if v, ok := m.unigrams[lw]; ok {
+		return v
+	}
+	// Possessives ("horse's", "builders'"): look up base noun.
+	if strings.HasSuffix(lw, "'s") && len(lw) > 2 {
+		if v, ok := m.unigrams[lw[:len(lw)-2]]; ok {
+			return v
+		}
+	}
+	if strings.HasSuffix(lw, "'") && len(lw) > 1 {
+		if v, ok := m.unigrams[lw[:len(lw)-1]]; ok {
+			return v
+		}
+	}
+	// Standard English contractions ("don't", "can't", "it's", "we're", "they've", "he'll").
+	if strings.HasSuffix(lw, "n't") || strings.HasSuffix(lw, "'re") ||
+		strings.HasSuffix(lw, "'ve") || strings.HasSuffix(lw, "'ll") ||
+		strings.HasSuffix(lw, "'d") || strings.HasSuffix(lw, "'m") {
+		return 50.0
+	}
+	// Hyphenated compounds ("well-built", "self-interest", "long-lived"):
+	// check space-separated phrase first, then minimum rate of constituent words.
+	if strings.Contains(lw, "-") {
+		spaced := strings.ReplaceAll(lw, "-", " ")
+		if pr, ok := m.phrases[spaced]; ok && pr > 0 {
+			return pr * 10.0
+		}
+		parts := strings.Split(lw, "-")
+		minRate := -1.0
+		for _, p := range parts {
+			if len(p) < 2 || hyphenSkipPrefix[p] {
+				continue
+			}
+			r := m.lookupUnigramLocked(p)
+			if minRate < 0 || r < minRate {
+				minRate = r
+			}
+		}
+		if minRate >= 0 {
+			return minRate
+		}
+	}
+	return 0
+}
+
+var hyphenSkipPrefix = map[string]bool{
+	"re": true, "un": true, "co": true, "de": true, "ex": true, "pre": true,
+	"pro": true, "non": true, "sub": true, "mid": true, "anti": true, "semi": true,
 }
 
 // PhraseRate looks up a multi-word phrase in the cached Google phrase table.
@@ -480,6 +644,9 @@ func (m *Model) CollocationFit(prev, cand, next string) float64 {
 func (m *Model) ScoreSentence(text string) Score {
 	if text == "" {
 		return Score{PeriodFit: 50}
+	}
+	if strings.Contains(text, "’") {
+		text = strings.ReplaceAll(text, "’", "'")
 	}
 	var (
 		sumLog, colSum float64

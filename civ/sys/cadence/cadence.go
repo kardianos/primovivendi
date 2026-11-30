@@ -13,24 +13,26 @@ import (
 var (
 	reWord        = regexp.MustCompile(`[A-Za-z]+(?:[-'][A-Za-z]+)*`)
 	reClausePivot = regexp.MustCompile(`(?i)(?:[;:—]|,\s+(?:but|yet|while|whereas|and|or|so|nor)\b)`)
+	reLatinateMud = regexp.MustCompile(`^[a-z]{5,}(?:tion|sion|ment|ity|ism|ist|ive|ize|ise|ance|ence|ical|ology|atory)$`)
 )
 
 // SentenceMetrics holds fast prosody and lexical-weight metrics for one sentence.
 type SentenceMetrics struct {
-	Words      int     `json:"words"`
-	Syllables  int     `json:"syllables"`
-	StrPct     float64 `json:"str_pct"`
-	MaxWeak    int     `json:"max_weak"`
-	EndStress  bool    `json:"end_stress"`
-	SylPerCW   float64 `json:"syl_per_cw"`
-	ConcMean   float64 `json:"conc_mean"`
-	AoAMean    float64 `json:"aoa_mean"`
-	PolyMean   float64 `json:"poly_mean"`
-	PivotCount int     `json:"pivot_count"`
-	MudCount   int     `json:"mud_count"`
-	Rhythm     float64 `json:"rhythm"`
-	Weight     float64 `json:"weight"`
-	Snap       float64 `json:"snap"`
+	Words      int      `json:"words"`
+	Syllables  int      `json:"syllables"`
+	StrPct     float64  `json:"str_pct"`
+	MaxWeak    int      `json:"max_weak"`
+	EndStress  bool     `json:"end_stress"`
+	SylPerCW   float64  `json:"syl_per_cw"`
+	ConcMean   float64  `json:"conc_mean"`
+	AoAMean    float64  `json:"aoa_mean"`
+	PolyMean   float64  `json:"poly_mean"`
+	PivotCount int      `json:"pivot_count"`
+	MudCount   int      `json:"mud_count"`
+	MudSpans   []string `json:"mud_spans,omitempty"`
+	Rhythm     float64  `json:"rhythm"`
+	Weight     float64  `json:"weight"`
+	Snap       float64  `json:"snap"`
 }
 
 // ParaMetrics aggregates cadence across a paragraph's sentences.
@@ -67,6 +69,13 @@ var finalStressed = map[string]bool{
 
 var mudPreps = map[string]bool{
 	"of": true, "for": true, "in": true, "with": true, "through": true, "by": true, "under": true, "within": true,
+	"across": true, "toward": true, "towards": true, "regarding": true, "concerning": true, "upon": true, "into": true,
+}
+
+var mudDeterminers = map[string]bool{
+	"the": true, "a": true, "an": true, "its": true, "their": true,
+	"this": true, "that": true, "these": true, "those": true, "such": true,
+	"our": true, "your": true, "his": true, "her": true, "any": true, "every": true,
 }
 
 // ScoreSentence computes rhythm, weight, and snap for a single sentence.
@@ -107,15 +116,11 @@ func ScoreSentence(text string, lex *lexicon.Bundle) SentenceMetrics {
 				stresses[0] = "1"
 			}
 		}
-		// Demote unstressed function words mid-sentence.
-		if prosodyWeak[lw] && !(isLast && finalStressed[lw]) {
-			for j := range stresses {
-				stresses[j] = "0"
-			}
-		}
+		// Demote unstressed function words mid-sentence WITHOUT mutating lex.CMU!
+		demoteWeak := prosodyWeak[lw] && !(isLast && finalStressed[lw])
 		for _, st := range stresses {
 			totalSyl++
-			if st == "1" || st == "2" {
+			if !demoteWeak && (st == "1" || st == "2") {
 				stressedSyl++
 				weakRun = 0
 			} else {
@@ -127,7 +132,7 @@ func ScoreSentence(text string, lex *lexicon.Bundle) SentenceMetrics {
 		}
 		if isLast && len(stresses) > 0 {
 			last := stresses[len(stresses)-1]
-			m.EndStress = last == "1" || last == "2"
+			m.EndStress = !demoteWeak && (last == "1" || last == "2")
 		}
 
 		if !prosodyWeak[lw] && len(lw) >= 3 {
@@ -150,23 +155,79 @@ func ScoreSentence(text string, lex *lexicon.Bundle) SentenceMetrics {
 		}
 	}
 
-	// Count consecutive abstract prepositional mud patterns ("of the X of the Y").
-	prepChain := 0
-	for i, raw := range words {
-		lw := strings.ToLower(raw)
-		if mudPreps[lw] {
-			prepChain++
-			if prepChain >= 2 && i >= 3 {
-				m.MudCount++
+	// Detect prepositional mud:
+	//   1) Abstract/Latinate prepositional chains (matching civ/lint/cadence.go):
+	//      2+ prepositional phrases whose heads are abstract/Latinate nominalizations
+	//      (e.g. "for the preservation of the institution of authority"), while
+	//      concrete idiom like "within an hour of birth" stays 0.
+	//   2) Tightly stacked concrete prepositional chains: 3+ back-to-back
+	//      prepositional phrases with <=2 words between prepositions (e.g.
+	//      "in the corner of the room under the shelf").
+	lows := make([]string, len(words))
+	for i, w := range words {
+		lows[i] = strings.ToLower(w)
+	}
+	var abstractSpans []string
+	for i := 0; i < len(lows)-1; i++ {
+		if !mudPreps[lows[i]] {
+			continue
+		}
+		j := i + 1
+		if j < len(lows) && mudDeterminers[lows[j]] {
+			j++
+		}
+		if j >= len(lows) {
+			continue
+		}
+		headIdx := -1
+		if isAbstractMudHead(lows[j], lex) {
+			headIdx = j
+		} else if j+1 < len(lows) && !prosodyWeak[lows[j]] && isAbstractMudHead(lows[j+1], lex) {
+			headIdx = j + 1
+		}
+		if headIdx >= 0 {
+			abstractSpans = append(abstractSpans, strings.Join(words[i:headIdx+1], " "))
+		}
+	}
+	if len(abstractSpans) >= 2 {
+		m.MudCount += len(abstractSpans) - 1
+		m.MudSpans = append(m.MudSpans, strings.Join(abstractSpans, " … "))
+	} else {
+		// Check for 3+ tightly stacked concrete prepositional phrases.
+		chainStart := -1
+		chainPreps := 0
+		gap := 0
+		flushConcrete := func(endIdx int) {
+			if chainPreps >= 3 && chainStart >= 0 && endIdx >= chainStart {
+				m.MudCount += chainPreps - 2
+				hi := min(len(words), endIdx+3)
+				m.MudSpans = append(m.MudSpans, strings.Join(words[chainStart:hi], " "))
 			}
-		} else if len(lw) > 3 && !prosodyWeak[lw] {
-			if prepChain > 0 {
-				// allow one content word inside a prep phrase before resetting
+			chainStart = -1
+			chainPreps = 0
+			gap = 0
+		}
+		for i, lw := range lows {
+			if lw == "and" || lw == "but" || lw == "that" || lw == "which" {
+				flushConcrete(i - 1)
+				continue
+			}
+			if mudPreps[lw] {
+				if chainPreps == 0 {
+					chainStart = i
+				}
+				chainPreps++
+				gap = 0
+			} else if chainPreps > 0 {
+				if !mudDeterminers[lw] {
+					gap++
+					if gap > 2 {
+						flushConcrete(i - 1)
+					}
+				}
 			}
 		}
-		if i > 0 && (lw == "and" || lw == "but" || lw == "that" || lw == "which") {
-			prepChain = 0
-		}
+		flushConcrete(len(lows) - 1)
 	}
 
 	m.Syllables = totalSyl
@@ -268,6 +329,42 @@ func ScoreParagraph(sents []string, lex *lexicon.Bundle) ParaMetrics {
 		}
 	}
 	return pm
+}
+
+func isAbstractMudHead(w string, lex *lexicon.Bundle) bool {
+	if prosodyWeak[w] || len(w) < 4 {
+		return false
+	}
+	if reLatinateMud.MatchString(w) {
+		return true
+	}
+	if lex == nil {
+		return false
+	}
+	if c, ok := lex.Concreteness[w]; ok {
+		if c < 2.55 {
+			return true
+		}
+		if c >= 3.2 {
+			return false
+		}
+	}
+	if a, ok := lex.AoA[w]; ok {
+		if a.Lemma != "" && a.Lemma != w {
+			if c, okC := lex.Concreteness[a.Lemma]; okC {
+				if c < 2.55 {
+					return true
+				}
+				if c >= 3.2 {
+					return false
+				}
+			}
+		}
+		if a.AoA >= 10.5 {
+			return true
+		}
+	}
+	return false
 }
 
 func clamp(v, lo, hi float64) float64 {

@@ -213,16 +213,17 @@ func ParseFallback(text string) *Tree {
 	rawToks := fallbackTokenize(text)
 	n := len(rawToks)
 	if n == 0 {
-		return &Tree{Text: strings.TrimSpace(text)}
+		return &Tree{Text: strings.TrimSpace(text), Fallback: true}
 	}
 	t := &Tree{
-		Toks: make([]Tok, n+1),
-		Head: make([]int, n+1),
-		Rel:  make([]string, n+1),
-		Kids: make([][]int, n+1),
-		Lo:   make([]int, n+1),
-		Hi:   make([]int, n+1),
-		Text: strings.TrimSpace(text),
+		Toks:     make([]Tok, n+1),
+		Head:     make([]int, n+1),
+		Rel:      make([]string, n+1),
+		Kids:     make([][]int, n+1),
+		Lo:       make([]int, n+1),
+		Hi:       make([]int, n+1),
+		Text:     strings.TrimSpace(text),
+		Fallback: true,
 	}
 	for i, tk := range rawToks {
 		tk.Index = i + 1

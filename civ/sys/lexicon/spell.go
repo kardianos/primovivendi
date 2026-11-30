@@ -198,7 +198,7 @@ func (sc *SpellChecker) CheckSentence(text string) SpellReport {
 	tokens := extractSpellTokens(text)
 	seen := map[string]bool{}
 	for idx, raw := range tokens {
-		w := strings.Trim(raw, "'-")
+		w := strings.Trim(raw, "'-‘’")
 		if w == "" {
 			continue
 		}
@@ -268,6 +268,7 @@ func (sc *SpellChecker) CheckSentence(text string) SpellReport {
 }
 
 func (sc *SpellChecker) isKnownWord(low string) bool {
+	low = strings.ReplaceAll(low, "’", "'")
 	if len(low) <= 1 {
 		return true
 	}
@@ -275,16 +276,16 @@ func (sc *SpellChecker) isKnownWord(low string) bool {
 		return true
 	}
 	// Possessives & common contractions.
-	if strings.HasSuffix(low, "'s") || strings.HasSuffix(low, "’s") {
-		base := strings.TrimSuffix(strings.TrimSuffix(low, "'s"), "’s")
+	if strings.HasSuffix(low, "'s") {
+		base := strings.TrimSuffix(low, "'s")
 		if sc.isKnownWord(base) {
 			return true
 		}
 	}
-	if strings.HasSuffix(low, "n't") || strings.HasSuffix(low, "n’t") {
+	if strings.HasSuffix(low, "n't") {
 		return true
 	}
-	for _, suf := range []string{"'re", "'ve", "'ll", "'d", "'m", "’re", "’ve", "’ll", "’d", "’m"} {
+	for _, suf := range []string{"'re", "'ve", "'ll", "'d", "'m"} {
 		if strings.HasSuffix(low, suf) {
 			base := strings.TrimSuffix(low, suf)
 			if sc.words[base] {
@@ -341,15 +342,21 @@ func (sc *SpellChecker) isKnownSimple(w string) bool {
 			return true
 		}
 	}
+	if strings.HasSuffix(w, "ier") && len(w) > 4 && sc.words[w[:len(w)-3]+"y"] {
+		return true
+	}
 	if strings.HasSuffix(w, "er") && len(w) > 3 {
 		stem := w[:len(w)-2]
-		if sc.words[stem] || sc.words[stem+"e"] {
+		if sc.words[stem] || sc.words[stem+"e"] || (len(stem) >= 2 && stem[len(stem)-1] == stem[len(stem)-2] && sc.words[stem[:len(stem)-1]]) {
 			return true
 		}
 	}
+	if strings.HasSuffix(w, "iest") && len(w) > 5 && sc.words[w[:len(w)-4]+"y"] {
+		return true
+	}
 	if strings.HasSuffix(w, "est") && len(w) > 4 {
 		stem := w[:len(w)-3]
-		if sc.words[stem] || sc.words[stem+"e"] {
+		if sc.words[stem] || sc.words[stem+"e"] || (len(stem) >= 2 && stem[len(stem)-1] == stem[len(stem)-2] && sc.words[stem[:len(stem)-1]]) {
 			return true
 		}
 	}
@@ -359,10 +366,12 @@ func (sc *SpellChecker) isKnownSimple(w string) bool {
 			return true
 		}
 	}
-	if strings.HasSuffix(w, "ness") && len(w) > 5 {
-		stem := w[:len(w)-4]
-		if sc.words[stem] || (strings.HasSuffix(stem, "i") && sc.words[stem[:len(stem)-1]+"y"]) {
-			return true
+	for _, suf := range []string{"ness", "less", "ful", "ment", "ship"} {
+		if strings.HasSuffix(w, suf) && len(w) > len(suf)+2 {
+			stem := w[:len(w)-len(suf)]
+			if sc.words[stem] || (strings.HasSuffix(stem, "i") && sc.words[stem[:len(stem)-1]+"y"]) {
+				return true
+			}
 		}
 	}
 	// Productive prefixes on known stems (e.g. "recompose", "unsettled", "prewar").

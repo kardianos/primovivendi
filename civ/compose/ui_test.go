@@ -257,7 +257,7 @@ func TestBandedScoreboardSpellingAndStructureFeedback(t *testing.T) {
 
 	tt := gowakutest.New(t, composeApp{Session: sess}, gowakutest.Options{Width: 1440, Height: 900})
 	dump := tt.Dump()
-	for _, want := range []string{"Spelling", "Linear", "N-gram", "Structure", "Fix Honour → Honor (UK→US)", "Sentence Diagnostics"} {
+	for _, want := range []string{"Spelling", "Grammar", "Linear", "N-gram", "Structure", "Fix Honour → Honor (UK→US)", "Diagnostics ("} {
 		if !strings.Contains(dump, want) {
 			t.Fatalf("expected %q in banded scoreboard UI dump:\n%s", want, dump)
 		}
@@ -279,6 +279,80 @@ func TestBandedScoreboardSpellingAndStructureFeedback(t *testing.T) {
 	}
 	if sess.DraftFeedback.Spelling.Tier != BandTarget || sess.DraftFeedback.Spelling.Value != 100 {
 		t.Fatalf("expected clean draft spelling score=100 (BandTarget), got %+v", sess.DraftFeedback.Spelling)
+	}
+}
+
+func TestUnifiedRightPaneDetailsNestingAndGrammarFix(t *testing.T) {
+	root := t.TempDir()
+	chapDir := filepath.Join(root, "civ", "chapters")
+	if err := os.MkdirAll(chapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	md := "# Chapter One\n\nShe has went to build a apple bridge.\n"
+	if err := os.WriteFile(filepath.Join(chapDir, "01_ch01.md"), []byte(md), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(root, filepath.Join(root, "civ", "notes", "compose"), false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+	sess, err := NewSession(eng, "ch01")
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	tt := gowakutest.New(t, composeApp{Session: sess}, gowakutest.Options{Width: 1440, Height: 900})
+
+	// 1. Click Grammar score card -> opens Grammar tab in right-pane Unified Details.
+	tt.Tap("Grammar score card")
+	if sess.DetailActive != "grammar" {
+		t.Fatalf("expected DetailActive='grammar', got %q", sess.DetailActive)
+	}
+	dump := tt.Dump()
+	if !strings.Contains(dump, "Fix has went → has gone") || !strings.Contains(dump, "Fix a apple → an apple") {
+		t.Fatalf("expected 1-click grammar fixes in Grammar detail view:\n%s", dump)
+	}
+
+	// 2. Click N-gram score card -> nests N-gram tab alongside Grammar tab.
+	tt.Tap("N-gram score card")
+	if sess.DetailActive != "ngram" || len(sess.DetailTabs) != 2 {
+		t.Fatalf("expected nested tabs [grammar, ngram], got active=%q tabs=%v", sess.DetailActive, sess.DetailTabs)
+	}
+	dump = tt.Dump()
+	if !strings.Contains(dump, "Rare 1850–1950 Words") || !strings.Contains(dump, "Weakest Reference-Corpus Bigrams") {
+		t.Fatalf("expected N-gram detail sections:\n%s", dump)
+	}
+
+	// 3. Open Definitions while N-gram & Grammar are open -> nests Definitions in the same right pane!
+	sess.DefineWord("bridge", "bridge", "NN")
+	tt.Pump()
+	if sess.DetailActive != "definitions" || len(sess.DetailTabs) != 3 {
+		t.Fatalf("expected 3 nested tabs including definitions, got active=%q tabs=%v", sess.DetailActive, sess.DetailTabs)
+	}
+
+	// 4. Switch back to Grammar tab and apply a 1-click grammar fix!
+	tt.Tap("Grammar")
+	if sess.DetailActive != "grammar" {
+		t.Fatalf("expected switching back to Grammar tab, got %q", sess.DetailActive)
+	}
+	tt.Tap("Fix a apple → an apple")
+	if !strings.Contains(sess.Plan.ActiveText, "an apple") {
+		t.Fatalf("expected active sentence to fix 'a apple' -> 'an apple', got %q", sess.Plan.ActiveText)
+	}
+
+	// 5. Expand full right pane (⤢), collapse (⤡), and uniformly close all via ×.
+	tt.Tap("⤢")
+	if !sess.DetailExpanded {
+		t.Fatal("expected DetailExpanded=true after tapping ⤢")
+	}
+	tt.Tap("⤡")
+	if sess.DetailExpanded {
+		t.Fatal("expected DetailExpanded=false after tapping ⤡")
+	}
+	tt.Tap("×")
+	if sess.DetailActive != "" || len(sess.DetailTabs) != 0 {
+		t.Fatalf("expected uniform close via ×, got active=%q tabs=%v", sess.DetailActive, sess.DetailTabs)
 	}
 }
 

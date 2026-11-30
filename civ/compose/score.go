@@ -53,18 +53,21 @@ type StructureMetrics struct {
 	SpineEcho    bool     `json:"spine_echo"`
 	PivotCount   int      `json:"pivot_count"`
 	MudCount     int      `json:"mud_count"`
+	MudSpans     []string `json:"mud_spans,omitempty"`
 	Notes        []string `json:"notes,omitempty"`
 }
 
-// SentenceFeedback bundles all four banded composer feedback dimensions for a
+// SentenceFeedback bundles all five banded composer feedback dimensions for a
 // sentence (or live preview/rewrite draft).
 type SentenceFeedback struct {
 	Text      string              `json:"text"`
 	Spelling  BandedScore         `json:"spelling"`
+	Grammar   BandedScore         `json:"grammar"`
 	Linear    BandedScore         `json:"linear"`
 	Ngram     BandedScore         `json:"ngram"`
 	Structure BandedScore         `json:"structure"`
 	SpellRep  lexicon.SpellReport `json:"spell_rep"`
+	GramRep   GrammarReport       `json:"gram_rep"`
 	LinMet    linear.Metrics      `json:"lin_met"`
 	NgScore   ngram.Score         `json:"ng_score"`
 	StructMet StructureMetrics    `json:"struct_met"`
@@ -72,6 +75,11 @@ type SentenceFeedback struct {
 
 var (
 	spellingBands = []BandRange{
+		{Lo: 0, Hi: 70, Tier: BandLow, Label: "Fix"},
+		{Lo: 70, Hi: 95, Tier: BandWatch, Label: "Watch"},
+		{Lo: 95, Hi: 100, Tier: BandTarget, Label: "Clean"},
+	}
+	grammarBands = []BandRange{
 		{Lo: 0, Hi: 70, Tier: BandLow, Label: "Fix"},
 		{Lo: 70, Hi: 95, Tier: BandWatch, Label: "Watch"},
 		{Lo: 95, Hi: 100, Tier: BandTarget, Label: "Clean"},
@@ -127,6 +135,7 @@ func ScoreSentenceStructure(
 		EndStress:  cad.EndStress,
 		PivotCount: cad.PivotCount,
 		MudCount:   cad.MudCount,
+		MudSpans:   append([]string(nil), cad.MudSpans...),
 	}
 	if m.Spine == "" {
 		m.Spine = "—"
@@ -219,7 +228,11 @@ func ScoreSentenceStructure(
 	}
 	if cad.MudCount > 0 {
 		score -= float64(cad.MudCount) * 7.0
-		m.Notes = append(m.Notes, fmt.Sprintf("prepositional mud (%d)", cad.MudCount))
+		if len(cad.MudSpans) > 0 {
+			m.Notes = append(m.Notes, fmt.Sprintf("prepositional mud (%d): %s", cad.MudCount, strings.Join(cad.MudSpans, "; ")))
+		} else {
+			m.Notes = append(m.Notes, fmt.Sprintf("prepositional mud (%d)", cad.MudCount))
+		}
 	}
 	if cad.PivotCount > 3 {
 		score -= float64(cad.PivotCount-3) * 4.0
@@ -279,6 +292,36 @@ func BandedSpelling(rep lexicon.SpellReport) BandedScore {
 		BandLabel:   lbl,
 		Tier:        tier,
 		Bands:       spellingBands,
+		TargetLabel: "95–100",
+		Summary:     summary,
+		Notes:       notes,
+	}
+}
+
+// BandedGrammar wraps a GrammarReport into a BandedScore.
+func BandedGrammar(rep GrammarReport) BandedScore {
+	tier, lbl := classifyBand(rep.Score, grammarBands)
+	summary := "0 issues"
+	var notes []string
+	if len(rep.Issues) > 0 {
+		var parts []string
+		if rep.HardCount > 0 {
+			parts = append(parts, fmt.Sprintf("%d err", rep.HardCount))
+		}
+		if rep.SoftCount > 0 {
+			parts = append(parts, fmt.Sprintf("%d watch", rep.SoftCount))
+		}
+		summary = strings.Join(parts, " · ")
+		for _, iss := range rep.Issues {
+			notes = append(notes, iss.Message)
+		}
+	}
+	return BandedScore{
+		Name:        "Grammar",
+		Value:       rep.Score,
+		BandLabel:   lbl,
+		Tier:        tier,
+		Bands:       grammarBands,
 		TargetLabel: "95–100",
 		Summary:     summary,
 		Notes:       notes,
@@ -385,16 +428,19 @@ func (e *Engine) EvaluateFeedback(
 	if e != nil {
 		lex = e.Lex
 	}
+	gramRep := CheckGrammar(text, tree, lex)
 	cadMet := cadence.ScoreSentence(text, lex)
 	structMet := ScoreSentenceStructure(tree, linMet, cadMet, prevTree, prev2Tree, nextTree, goal)
 
 	return SentenceFeedback{
 		Text:      text,
 		Spelling:  BandedSpelling(spellRep),
+		Grammar:   BandedGrammar(gramRep),
 		Linear:    BandedLinear(linMet),
 		Ngram:     BandedNgram(ngScore),
 		Structure: BandedStructure(structMet),
 		SpellRep:  spellRep,
+		GramRep:   gramRep,
 		LinMet:    linMet,
 		NgScore:   ngScore,
 		StructMet: structMet,

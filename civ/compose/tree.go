@@ -428,7 +428,7 @@ func (ds *DecisionStore) applyNode(n DecisionNode) {
 		st.Locks = append([]linear.SpanLock(nil), n.Locks...)
 	}
 	switch n.Action {
-	case "manual_rewrite", "select_phrase", "fix_spelling":
+	case "manual_rewrite", "select_phrase", "fix_spelling", "fix_grammar":
 		st.BaseText = n.Text
 		st.CurrentText = n.Text
 		st.StructID = "as_is"

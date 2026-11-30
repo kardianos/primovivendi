@@ -70,10 +70,11 @@ type Tree struct {
 	Lo    []int    // 1-based inclusive subtree start
 	Hi    []int    // 1-based inclusive subtree end
 	Root  int
-	Begin int
-	End   int
-	Text  string
-	Parse string
+	Begin    int
+	End      int
+	Text     string
+	Parse    string
+	Fallback bool // true when built by heuristic ParseFallback rather than spaCy/CoreNLP
 }
 
 // Constituent is a parsed constituency tree node from CoreNLP's S-expression.
