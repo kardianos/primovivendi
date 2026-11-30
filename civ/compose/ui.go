@@ -78,7 +78,7 @@ func (c *composeState) jumpHoriz(ctrl *basic.ScrollController, pos *basic.Scroll
 }
 
 func (c *composeState) typing() bool {
-	return c.s.RewriteFocus || c.s.LockFocus || c.s.CustomPhraseFocus || c.s.PhraseSearchFocus || c.s.WeightFocus
+	return c.s.RewriteFocus || c.s.LockFocus || c.s.CustomPhraseFocus || c.s.PhraseSearchFocus || c.s.WeightFocus || c.s.DefFocus
 }
 
 func (c *composeState) scrollHoriz(delta float64) {
@@ -138,8 +138,15 @@ func (c *composeState) shortcuts() []interact.Action {
 		add(input.KeyL, 0, c.ui(func() { c.s.SetPass(PassLoop) }))
 		add(input.KeyLeft, 0, c.ui(func() { c.scrollHoriz(-220) }))
 		add(input.KeyRight, 0, c.ui(func() { c.scrollHoriz(220) }))
-		add(input.KeyEscape, 0, c.ui(c.s.ClearSelection))
+		add(input.KeyD, 0, c.ui(c.s.DefineCurrent))
 	}
+	add(input.KeyEscape, 0, c.ui(func() {
+		if c.s.HasSelection() {
+			c.s.ClearSelection()
+		} else if c.s.DefOpen {
+			c.s.CloseDefinitions()
+		}
+	}))
 	add(input.KeyEnter, input.ModControl, c.ui(func() { c.s.ApplyManualRewrite(c.s.RewriteDraft) }))
 	return out
 }
@@ -179,6 +186,12 @@ func (c *composeState) topBar(th *theme.Theme, muted text.Style) gowaku.Widget {
 			viewBtn("2. Diagram", ViewDiagram),
 			viewBtn("3. Hybrid", ViewHybrid),
 			basic.Expanded{Child: basic.SizedBox{}},
+			c.btn("Define (D)", func() control.ButtonStyle {
+				if c.s.DefOpen {
+					return control.ButtonPrimary
+				}
+				return control.ButtonQuiet
+			}(), c.ui(c.s.ToggleDefOpen)),
 			c.btn("Train NN", control.ButtonNormal, c.ui(c.s.TrainNN)),
 			c.btn(c.s.NNStatus(), control.ButtonQuiet, c.ui(func() {
 				c.s.Engine.UseNN = !c.s.Engine.UseNN
@@ -293,7 +306,22 @@ func (c *composeState) workspacePane(th *theme.Theme, body, muted text.Style) go
 	if c.s.HasSelection() {
 		paneChildren = append(paneChildren, c.phraseBar(th, muted))
 	}
-	paneChildren = append(paneChildren, basic.Expanded{Child: graphWidget})
+	if c.s.DefOpen {
+		splitPos := float32(0.50)
+		if c.s.HasSelection() {
+			splitPos = 0.35
+		}
+		paneChildren = append(paneChildren, basic.Expanded{Child: control.SplitPane{
+			Axis:      layout.Vertical,
+			Position:  splitPos,
+			MinFirst:  88,
+			MinSecond: 120,
+			First:     graphWidget,
+			Second:    c.definitionPanel(th, body, muted),
+		}})
+	} else {
+		paneChildren = append(paneChildren, basic.Expanded{Child: graphWidget})
+	}
 
 	return basic.Padding{
 		Insets: geom.Insets{Left: 10, Right: 10, Top: 8, Bottom: 8},
@@ -317,7 +345,8 @@ func (c *composeState) phraseBar(th *theme.Theme, muted text.Style) gowaku.Widge
 			OnEnter: c.ui(func() { c.s.HoverPhrase(opt.ID) }),
 			OnExit:  c.ui(c.s.ClearHover),
 			Child: interact.GestureDetector{
-				OnTap: c.ui(func() { c.s.ApplyPhraseOption(opt.ID) }),
+				OnTap:            c.ui(func() { c.s.ApplyPhraseOption(opt.ID) }),
+				OnSecondaryTapAt: func(layout.Tap) { c.SetState(func() { c.s.DefinePhraseOption(opt.ID) }) },
 				Child: basic.Container{
 					Color:   bg,
 					Border:  paint.Stroke{Width: 1, Color: bCol},
@@ -384,13 +413,19 @@ func (c *composeState) phraseBar(th *theme.Theme, muted text.Style) gowaku.Widge
 			c.btn("Extend ▶", control.ButtonQuiet, c.ui(c.s.ExtendSelectionRight)),
 			c.btn("Lock Phrase", control.ButtonQuiet, c.ui(c.s.LockSelectedSpan)),
 			c.btn("Lock Global", control.ButtonQuiet, c.ui(c.s.LockSelectedSpanGlobally)),
+			c.btn("Define", control.ButtonQuiet, c.ui(func() { c.s.DefineWord(ph, "", "") })),
 			basic.Expanded{Child: field.Input{
-				Label: "Custom phrasing",
-				Value: c.s.CustomPhraseDraft,
+				Label:       "Custom phrasing",
+				HideLabel:   true,
+				Placeholder: "Custom phrasing…",
+				Value:       c.s.CustomPhraseDraft,
 				OnChange: func(v string) {
 					if v != c.s.CustomPhraseDraft {
 						c.SetState(func() { c.s.CustomPhraseDraft = v })
 					}
+				},
+				OnSubmit: func(v string) {
+					c.SetState(func() { c.s.ApplyCustomPhrase(v) })
 				},
 				OnFocus: func(focused bool) {
 					if focused != c.s.CustomPhraseFocus {
@@ -403,12 +438,17 @@ func (c *composeState) phraseBar(th *theme.Theme, muted text.Style) gowaku.Widge
 		}},
 		basic.Row{Spacing: 5, Cross: layout.CrossCenter, Children: []gowaku.Widget{
 			basic.Expanded{Child: field.Input{
-				Label: "Search phrases (steady *, * living, concept, +boost -avoid)",
-				Value: c.s.PhraseSearchDraft,
+				Label:       "Search phrases (steady *, * living, concept, +boost -avoid)",
+				HideLabel:   true,
+				Placeholder: "Search phrases (steady *, * living, concept, +boost -avoid) · Enter to search",
+				Value:       c.s.PhraseSearchDraft,
 				OnChange: func(v string) {
 					if v != c.s.PhraseSearchDraft {
 						c.SetState(func() { c.s.PhraseSearchDraft = v })
 					}
+				},
+				OnSubmit: func(v string) {
+					c.SetState(func() { c.s.ApplyPhraseSearch(v) })
 				},
 				OnFocus: func(focused bool) {
 					if focused != c.s.PhraseSearchFocus {
@@ -526,6 +566,262 @@ func (c *composeState) weightChooserPanel(th *theme.Theme, muted text.Style) gow
 	}
 }
 
+// Inline WordNet 3.1 + local Oxford English Dictionary (2nd Ed.) definition panel.
+func (c *composeState) definitionPanel(th *theme.Theme, body, muted text.Style) gowaku.Widget {
+	tabBtn := func(id, label string) gowaku.Widget {
+		st := control.ButtonQuiet
+		if c.s.DefTab == id || (c.s.DefTab == "" && id == "both") {
+			st = control.ButtonPrimary
+		}
+		return c.btn(label, st, c.ui(func() { c.s.DefTab = id }))
+	}
+	quoteStyle := control.ButtonQuiet
+	quoteLbl := "Quotes: OFF"
+	if c.s.DefShowQuotes {
+		quoteStyle = control.ButtonPrimary
+		quoteLbl = "Quotes: ON"
+	}
+	followStyle := control.ButtonQuiet
+	followLbl := "Follow Hover"
+	if c.s.DefFollowHover {
+		followStyle = control.ButtonPrimary
+		followLbl = "Following Hover"
+	}
+
+	headerRow := basic.Row{Spacing: 5, Cross: layout.CrossCenter, Children: []gowaku.Widget{
+		basic.Text{Content: "Definitions", Style: text.Style{Size: szSmall, Weight: 700, Color: th.Color.Accent}},
+		basic.Expanded{Child: field.Input{
+			Label:       "Define word",
+			HideLabel:   true,
+			Placeholder: "Type a word and press Enter…",
+			Value:       c.s.DefDraft,
+			OnChange: func(v string) {
+				if v != c.s.DefDraft {
+					c.SetState(func() { c.s.DefDraft = v })
+				}
+			},
+			OnSubmit: func(v string) {
+				c.SetState(func() { c.s.DefineWord(v, "", "") })
+			},
+			OnFocus: func(focused bool) {
+				if focused != c.s.DefFocus {
+					c.SetState(func() { c.s.DefFocus = focused })
+				}
+			},
+		}},
+		c.btn("Lookup", control.ButtonNormal, c.ui(func() { c.s.DefineWord(c.s.DefDraft, "", "") })),
+		tabBtn("both", "Both"),
+		tabBtn("wordnet", fmt.Sprintf("WordNet (%d)", len(c.s.DefWN.Senses))),
+		tabBtn("oed", fmt.Sprintf("OED (%d)", len(c.s.DefOED.Articles))),
+		c.btn(quoteLbl, quoteStyle, c.ui(func() { c.s.DefShowQuotes = !c.s.DefShowQuotes })),
+		c.btn(followLbl, followStyle, c.ui(func() { c.s.DefFollowHover = !c.s.DefFollowHover })),
+		c.btn("×", control.ButtonQuiet, c.ui(c.s.CloseDefinitions)),
+	}}
+
+	var contentWidget gowaku.Widget
+	switch c.s.DefTab {
+	case "wordnet":
+		contentWidget = c.wordNetDefColumn(th, muted)
+	case "oed":
+		contentWidget = c.oedDefColumn(th, muted)
+	default:
+		contentWidget = basic.Row{Spacing: 8, Cross: layout.CrossStretch, Children: []gowaku.Widget{
+			basic.Expanded{Child: c.wordNetDefColumn(th, muted)},
+			basic.Expanded{Child: c.oedDefColumn(th, muted)},
+		}}
+	}
+
+	rows := []gowaku.Widget{headerRow}
+	if len(c.s.DefChips) > 1 {
+		var chips []gowaku.Widget
+		for _, ch := range c.s.DefChips {
+			ch := ch
+			st := control.ButtonQuiet
+			if strings.EqualFold(ch, c.s.DefQuery) {
+				st = control.ButtonPrimary
+			}
+			chips = append(chips, c.btn(ch, st, c.ui(func() { c.s.DefineWord(ch, "", "") })))
+		}
+		rows = append(rows, basic.Wrap{Spacing: 4, RunSpacing: 3, Children: chips})
+	}
+	rows = append(rows, basic.Expanded{Child: contentWidget})
+
+	return basic.Container{
+		Color:   th.Color.Card,
+		Border:  paint.Stroke{Width: 1, Color: th.Color.Accent},
+		Radius:  6,
+		Padding: geom.Insets{Left: 10, Right: 10, Top: 6, Bottom: 6},
+		Child:   basic.Column{Cross: layout.CrossStretch, Spacing: 6, Children: rows},
+	}
+}
+
+func (c *composeState) wordNetDefColumn(th *theme.Theme, muted text.Style) gowaku.Widget {
+	wn := c.s.DefWN
+	hdr := "WordNet 3.1"
+	if wn.Query != "" {
+		hdr = fmt.Sprintf("WordNet 3.1 · %s", wn.Query)
+		if wn.Resolved != "" && !strings.EqualFold(wn.Resolved, wn.Query) {
+			hdr += fmt.Sprintf(" (→ %s)", wn.Resolved)
+		}
+	}
+
+	items := []gowaku.Widget{
+		basic.Text{Content: hdr, Style: text.Style{Size: szSmall, Weight: 700, Color: th.Color.Ink}},
+	}
+	if c.s.DefQuery == "" {
+		items = append(items, basic.Text{Content: "Right-click any word/option or press D to pull up WordNet & OED definitions.", Style: muted})
+	} else if len(wn.Senses) == 0 {
+		items = append(items, basic.Text{Content: fmt.Sprintf("No WordNet 3.1 entry for %q.", c.s.DefQuery), Style: muted})
+	} else {
+		for _, sn := range wn.Senses {
+			sn := sn
+			var senseRows []gowaku.Widget
+			senseRows = append(senseRows, basic.Text{
+				Content: fmt.Sprintf("%s %d. %s", sn.POS, sn.Rank, sn.Def),
+				Style:   text.Style{Size: szSmall, Color: th.Color.Ink},
+			})
+			for _, ex := range sn.Examples {
+				senseRows = append(senseRows, basic.Padding{
+					Insets: geom.Insets{Left: 10},
+					Child:  basic.Text{Content: "“" + ex + "”", Style: text.Style{Size: szTiny, Color: th.Color.Ink2}},
+				})
+			}
+			// Clickable related words (synonyms / similar / hypernyms / antonyms).
+			var relChips []gowaku.Widget
+			addChips := func(prefix string, words []string, limit int) {
+				for i, w := range words {
+					if i >= limit {
+						break
+					}
+					wCopy := w
+					lbl := wCopy
+					if i == 0 && prefix != "" {
+						lbl = prefix + " " + wCopy
+					}
+					relChips = append(relChips, c.btn(lbl, control.ButtonQuiet, c.ui(func() { c.s.DefineWord(wCopy, "", "") })))
+				}
+			}
+			addChips("syn:", sn.Synonyms, 5)
+			addChips("sim:", sn.Similar, 3)
+			addChips("ant:", sn.Antonyms, 2)
+			addChips("is-a:", sn.Hypernyms, 2)
+			if len(relChips) > 0 {
+				senseRows = append(senseRows, basic.Wrap{Spacing: 3, RunSpacing: 2, Children: relChips})
+			}
+			items = append(items, basic.Container{
+				Color:   th.Color.Sidebar,
+				Border:  paint.Stroke{Width: 1, Color: th.Color.Hair},
+				Radius:  4,
+				Padding: geom.Insets{Left: 7, Right: 7, Top: 4, Bottom: 4},
+				Child:   basic.Column{Size: layout.MainMin, Cross: layout.CrossStretch, Spacing: 2, Children: senseRows},
+			})
+		}
+	}
+
+	return basic.Container{
+		Color:   th.Color.Sidebar.WithAlpha(0.45),
+		Border:  paint.Stroke{Width: 1, Color: th.Color.Hair},
+		Radius:  5,
+		Padding: geom.Insets{Left: 8, Right: 8, Top: 6, Bottom: 6},
+		Child: basic.Scroll{
+			Child: basic.Column{Size: layout.MainMin, Cross: layout.CrossStretch, Spacing: 5, Children: items},
+		},
+	}
+}
+
+func (c *composeState) oedDefColumn(th *theme.Theme, muted text.Style) gowaku.Widget {
+	oed := c.s.DefOED
+	hdr := "Oxford English Dictionary (2nd Ed.)"
+	if oed.Query != "" {
+		hdr = fmt.Sprintf("OED 2nd Ed. · %s", oed.Query)
+		if oed.Resolved != "" && !strings.EqualFold(oed.Resolved, oed.Query) {
+			hdr += fmt.Sprintf(" (→ %s)", oed.Resolved)
+		}
+	}
+
+	items := []gowaku.Widget{
+		basic.Text{Content: hdr, Style: text.Style{Size: szSmall, Weight: 700, Color: th.Color.Ink}},
+	}
+	if c.s.Engine == nil || !c.s.Engine.OED.Ready() {
+		items = append(items, basic.Text{
+			Content: "Local OED dictionary not found (checked GoldenDict config & /usr/share/oad). Pass -oed-dir or set CIV_OED_DIR.",
+			Style:   muted,
+		})
+	} else if c.s.DefQuery == "" {
+		items = append(items, basic.Text{Content: "Right-click any word/option or press D to pull up OED definitions.", Style: muted})
+	} else if len(oed.Articles) == 0 {
+		items = append(items, basic.Text{Content: fmt.Sprintf("No OED entry for %q.", c.s.DefQuery), Style: muted})
+	} else {
+		const maxInitialSenses = 20
+		totalSenses := 0
+		for _, art := range oed.Articles {
+			totalSenses += len(art.Senses)
+		}
+		shownSenses := 0
+		truncated := false
+
+		for _, art := range oed.Articles {
+			var artRows []gowaku.Widget
+			artRows = append(artRows, basic.Text{
+				Content: art.Headword,
+				Style:   text.Style{Size: szSmall, Weight: 700, Color: th.Color.Accent},
+			})
+			if art.Header != "" {
+				artRows = append(artRows, basic.Text{
+					Content: art.Header,
+					Style:   text.Style{Size: szTiny, Color: th.Color.Ink2},
+				})
+			}
+			for _, sn := range art.Senses {
+				if !c.s.DefShowAllOED && shownSenses >= maxInitialSenses {
+					truncated = true
+					break
+				}
+				shownSenses++
+				artRows = append(artRows, basic.Text{
+					Content: sn.Definition,
+					Style:   text.Style{Size: szSmall, Color: th.Color.Ink},
+				})
+				if c.s.DefShowQuotes {
+					for _, q := range sn.Quotes {
+						artRows = append(artRows, basic.Padding{
+							Insets: geom.Insets{Left: 10},
+							Child:  basic.Text{Content: q, Style: text.Style{Size: szTiny, Color: th.Color.Ink2}},
+						})
+					}
+				}
+			}
+			items = append(items, basic.Container{
+				Color:   th.Color.Sidebar,
+				Border:  paint.Stroke{Width: 1, Color: th.Color.Hair},
+				Radius:  4,
+				Padding: geom.Insets{Left: 7, Right: 7, Top: 4, Bottom: 4},
+				Child:   basic.Column{Size: layout.MainMin, Cross: layout.CrossStretch, Spacing: 3, Children: artRows},
+			})
+			if truncated {
+				break
+			}
+		}
+		if truncated {
+			items = append(items, c.btn(
+				fmt.Sprintf("Show all %d OED senses", totalSenses),
+				control.ButtonNormal,
+				c.ui(func() { c.s.DefShowAllOED = true }),
+			))
+		}
+	}
+
+	return basic.Container{
+		Color:   th.Color.Sidebar.WithAlpha(0.45),
+		Border:  paint.Stroke{Width: 1, Color: th.Color.Hair},
+		Radius:  5,
+		Padding: geom.Insets{Left: 8, Right: 8, Top: 6, Bottom: 6},
+		Child: basic.Scroll{
+			Child: basic.Column{Size: layout.MainMin, Cross: layout.CrossStretch, Spacing: 5, Children: items},
+		},
+	}
+}
+
 func (c *composeState) paragraphPreviewCard(th *theme.Theme, body, muted text.Style) gowaku.Widget {
 	blk := c.s.ActiveBlock()
 	_, texts, _ := c.s.ParagraphTexts()
@@ -592,19 +888,186 @@ func (c *composeState) paragraphPreviewCard(th *theme.Theme, body, muted text.St
 		Color:   th.Color.Card,
 		Border:  paint.Stroke{Width: 1, Color: th.Color.Hair},
 		Radius:  6,
-		Padding: geom.Insets{Left: 10, Right: 10, Top: 8, Bottom: 8},
-		Child: basic.Column{Size: layout.MainMin, Cross: layout.CrossStretch, Spacing: 6, Children: []gowaku.Widget{
+		Padding: geom.Insets{Left: 10, Right: 10, Top: 7, Bottom: 7},
+		Child: basic.Column{Size: layout.MainMin, Cross: layout.CrossStretch, Spacing: 5, Children: []gowaku.Widget{
 			basic.Row{Spacing: 6, Cross: layout.CrossCenter, Children: append(
 				append([]gowaku.Widget{
-					basic.Text{Content: fmt.Sprintf("P%d", c.s.ParaPos+1), Style: text.Style{Size: szSmall, Weight: 700, Color: th.Color.Accent}},
+					basic.Text{Content: fmt.Sprintf("P%d", c.s.ParaPos+1), Style: text.Style{Size: szSmall, Weight: 700, Color: th.Color.Accent, MaxLines: 1}},
 				}, sentPills...),
 				basic.Expanded{Child: basic.SizedBox{}},
-				basic.Text{Content: headerRight, Style: muted},
+				basic.Text{Content: headerRight, Style: text.Style{Size: szSmall, Color: th.Color.Ink2, MaxLines: 1}},
 			)},
-			basic.RichText{Style: body, Spans: spans},
-			basic.Text{Content: goalLine, Style: text.Style{Size: szSmall, Weight: 600, Color: th.Color.Accent}},
+			StableHeightBox{
+				Locked:   c.s.HoverKind != "",
+				ExtraPad: 22,
+				Child:    basic.RichText{Style: body, Spans: spans},
+			},
+			basic.Text{Content: goalLine, Style: text.Style{Size: szSmall, Weight: 600, Color: th.Color.Accent, MaxLines: 1}},
+			c.bandedScoreboard(th, muted),
 		}},
 	}
+}
+
+func (c *composeState) bandedScoreboard(th *theme.Theme, muted text.Style) gowaku.Widget {
+	if c.s.Plan == nil {
+		return basic.SizedBox{}
+	}
+	fb := c.s.Plan.Feedback
+	prevFB, prevTag := c.s.ActivePreviewFeedback()
+
+	makeSegments := func(bands []BandRange) []GaugeSegment {
+		segs := make([]GaugeSegment, 0, len(bands))
+		for _, b := range bands {
+			col := th.Color.Warning.WithAlpha(0.38)
+			switch b.Tier {
+			case BandLow:
+				col = th.Color.Danger.WithAlpha(0.32)
+			case BandTarget:
+				col = th.Color.Success.WithAlpha(0.45)
+			}
+			segs = append(segs, GaugeSegment{Lo: b.Lo, Hi: b.Hi, Color: col})
+		}
+		return segs
+	}
+
+	badgeBg := func(tier BandTier) geom.Color {
+		switch tier {
+		case BandLow:
+			return th.Color.Danger.WithAlpha(0.16)
+		case BandTarget:
+			return th.Color.Success.WithAlpha(0.18)
+		default:
+			return th.Color.Warning.WithAlpha(0.24)
+		}
+	}
+	badgeInk := func(tier BandTier) geom.Color {
+		switch tier {
+		case BandLow:
+			return th.Color.Danger
+		case BandTarget:
+			return th.Color.Success
+		default:
+			return th.Color.Ink
+		}
+	}
+
+	meter := func(cur BandedScore, prev *BandedScore) gowaku.Widget {
+		scoreText := fmt.Sprintf("%.0f", cur.Value)
+		hasPrev := false
+		prevVal := cur.Value
+		deltaText := ""
+		if prev != nil {
+			hasPrev = true
+			prevVal = prev.Value
+			if diff := prev.Value - cur.Value; diff >= 0.5 || diff <= -0.5 {
+				deltaText = fmt.Sprintf("→%.0f (%+.0f)", prev.Value, diff)
+			}
+		}
+		showBand := cur
+		if prev != nil {
+			showBand = *prev
+		}
+		topItems := []gowaku.Widget{
+			basic.Text{Content: cur.Name, Style: text.Style{Size: szTiny, Weight: 700, Color: th.Color.Ink, MaxLines: 1}},
+			basic.Text{Content: scoreText, Style: text.Style{Size: szTiny, Weight: 700, Color: badgeInk(cur.Tier), MaxLines: 1}},
+		}
+		if deltaText != "" {
+			topItems = append(topItems, basic.Text{Content: deltaText, Style: text.Style{Size: szTiny, Weight: 700, Color: th.Color.Accent, MaxLines: 1}})
+		}
+		topItems = append(topItems,
+			basic.Expanded{Child: basic.SizedBox{}},
+			basic.Container{
+				Color:   badgeBg(showBand.Tier),
+				Radius:  3,
+				Padding: geom.Insets{Left: 4, Right: 4, Top: 1, Bottom: 1},
+				Child:   basic.Text{Content: showBand.BandLabel, Style: text.Style{Size: szTiny, Weight: 600, Color: badgeInk(showBand.Tier), MaxLines: 1}},
+			},
+		)
+
+		detail := fmt.Sprintf("[%s] %s", cur.TargetLabel, showBand.Summary)
+		return basic.Expanded{Child: basic.Container{
+			Color:   th.Color.Sidebar.WithAlpha(0.6),
+			Border:  paint.Stroke{Width: 1, Color: th.Color.Hair},
+			Radius:  4,
+			Padding: geom.Insets{Left: 6, Right: 6, Top: 3, Bottom: 3},
+			Child: basic.Column{Size: layout.MainMin, Cross: layout.CrossStretch, Spacing: 2, Children: []gowaku.Widget{
+				basic.Row{Spacing: 4, Cross: layout.CrossCenter, Children: topItems},
+				BandGauge{
+					Height:       10,
+					Min:          0,
+					Max:          100,
+					Value:        cur.Value,
+					HasPreview:   hasPrev,
+					PreviewValue: prevVal,
+					Segments:     makeSegments(cur.Bands),
+					MarkerColor:  th.Color.Ink,
+					PreviewColor: th.Color.Accent,
+					BorderColor:  th.Color.Hair,
+				},
+				basic.Text{Content: detail, Style: text.Style{Size: szTiny, Color: th.Color.Ink2, MaxLines: 1}},
+			}},
+		}}
+	}
+
+	var pSpell, pLin, pNg, pStr *BandedScore
+	if prevFB != nil {
+		pSpell = &prevFB.Spelling
+		pLin = &prevFB.Linear
+		pNg = &prevFB.Ngram
+		pStr = &prevFB.Structure
+	}
+
+	rows := []gowaku.Widget{
+		basic.Row{Spacing: 6, Cross: layout.CrossStart, Children: []gowaku.Widget{
+			meter(fb.Spelling, pSpell),
+			meter(fb.Linear, pLin),
+			meter(fb.Ngram, pNg),
+			meter(fb.Structure, pStr),
+		}},
+	}
+
+	// Inline 1-click spelling fix chips when the active sentence has spelling findings.
+	if len(fb.SpellRep.Issues) > 0 {
+		var fixes []gowaku.Widget
+		fixes = append(fixes, basic.Text{Content: "Spelling:", Style: text.Style{Size: szTiny, Weight: 700, Color: th.Color.Danger}})
+		for _, iss := range fb.SpellRep.Issues {
+			iss := iss
+			if len(iss.Suggestions) > 0 {
+				sug := iss.Suggestions[0]
+				tag := "typo"
+				bStyle := control.ButtonDanger
+				if iss.Kind == "british" {
+					tag = "UK→US"
+					bStyle = control.ButtonNormal
+				}
+				fixes = append(fixes, c.btn(
+					fmt.Sprintf("Fix %s → %s (%s)", iss.Word, sug, tag),
+					bStyle,
+					c.ui(func() { c.s.FixSpelling(iss.Word, sug) }),
+				))
+			} else {
+				fixes = append(fixes, basic.Text{Content: iss.Message, Style: text.Style{Size: szTiny, Color: th.Color.Danger}})
+			}
+		}
+		rows = append(rows, basic.Wrap{Spacing: 4, RunSpacing: 3, Children: fixes})
+	} else if prevTag == "draft" && prevFB != nil && len(prevFB.SpellRep.Issues) > 0 {
+		var fixes []gowaku.Widget
+		fixes = append(fixes, basic.Text{Content: "Draft spelling:", Style: text.Style{Size: szTiny, Weight: 700, Color: th.Color.Accent}})
+		for _, iss := range prevFB.SpellRep.Issues {
+			iss := iss
+			if len(iss.Suggestions) > 0 {
+				sug := iss.Suggestions[0]
+				fixes = append(fixes, c.btn(
+					fmt.Sprintf("Fix draft %s → %s", iss.Word, sug),
+					control.ButtonNormal,
+					c.ui(func() { c.s.FixDraftSpelling(iss.Word, sug) }),
+				))
+			}
+		}
+		rows = append(rows, basic.Wrap{Spacing: 4, RunSpacing: 3, Children: fixes})
+	}
+
+	return basic.Column{Size: layout.MainMin, Cross: layout.CrossStretch, Spacing: 4, Children: rows}
 }
 
 func (c *composeState) structureStrip(th *theme.Theme, muted text.Style) gowaku.Widget {
@@ -635,7 +1098,7 @@ func (c *composeState) structureStrip(th *theme.Theme, muted text.Style) gowaku.
 					Child: basic.Column{Size: layout.MainMin, Cross: layout.CrossStart, Spacing: 2, Children: []gowaku.Widget{
 						basic.Text{Content: sc.Label, Style: text.Style{Size: szSmall, Weight: 700, Color: th.Color.Ink}},
 						basic.Text{
-							Content: fmt.Sprintf("Lin %.0f · Snap %.0f · Score %.1f", sc.Metrics.Score, sc.Cadence.Snap, sc.Combined),
+							Content: fmt.Sprintf("Str %.0f (%s) · Lin %.0f · Ng %.0f", sc.StructScore.Score, BandedStructure(sc.StructScore).BandLabel, sc.Metrics.Score, sc.Ngram.PeriodFit),
 							Style:   text.Style{Size: szTiny, Color: th.Color.Ink2},
 						},
 					}},
@@ -664,34 +1127,71 @@ func (c *composeState) latticeView(th *theme.Theme, muted text.Style) gowaku.Wid
 		idx, slot := idx, slot
 		var items []gowaku.Widget
 
-		// Slot header chip (click to select/extend a multi-word phrase; double-click to lock).
+		// Slot header chip with integrated phrase-selection checkbox:
+		//   unchecked -> empty box
+		//   1 word clicked -> half-gray check (anchor; check another box to select range, or click again to clear)
+		//   2+ words range -> full accent check across the range
+		//   right-click -> open inline WordNet + OED definition without altering selection.
 		hdrBg := th.Color.Card
 		hdrBorder := th.Color.Hair
 		badge := slot.POS
-		inSel := c.s.HasSelection() && idx >= c.s.SelLo && idx <= c.s.SelHi
+		chkState := CheckState(c.s.SlotCheckState(idx))
 		if slot.Locked {
 			hdrBg = th.Color.Danger.WithAlpha(0.16)
 			hdrBorder = th.Color.Danger
 			badge = "LOCK"
-		} else if inSel {
-			hdrBg = th.Color.Accent.WithAlpha(0.30)
+		} else if slot.SpellKind == "typo" {
+			hdrBg = th.Color.Danger.WithAlpha(0.14)
+			hdrBorder = th.Color.Danger
+			badge = "SPELL?"
+		} else if slot.SpellKind == "british" {
+			hdrBg = th.Color.Warning.WithAlpha(0.20)
+			hdrBorder = th.Color.Warning
+			badge = "UK→US"
+		} else if chkState == CheckFull {
+			hdrBg = th.Color.Accent.WithAlpha(0.24)
 			hdrBorder = th.Color.Accent
 			badge = "PHRASE"
+		} else if chkState == CheckPartial {
+			hdrBg = th.Color.Ink2.WithAlpha(0.12)
+			hdrBorder = th.Color.Ink2
+			badge = "ANCHOR"
 		} else if slot.Swapped {
-			hdrBg = th.Color.Accent.WithAlpha(0.22)
-			hdrBorder = th.Color.Accent
+			hdrBg = th.Color.Success.WithAlpha(0.14)
+			hdrBorder = th.Color.Success
 			badge = "SWAP"
 		}
+		checkBox := interact.Semantics{
+			Label: fmt.Sprintf("Phrase check %d %s", idx, slot.Text),
+			Child: interact.GestureDetector{
+				OnTap: c.ui(func() { c.s.SelectSlotHeader(idx) }),
+				Child: basic.Padding{
+					Insets: geom.Insets{Right: 2, Top: 2, Bottom: 2},
+					Child: PhraseCheckbox{
+						Size:        14,
+						State:       chkState,
+						FieldColor:  th.Color.Field,
+						BorderColor: th.Color.Hair,
+						GrayColor:   th.Color.Ink2,
+						AccentColor: th.Color.Accent,
+						OnAccent:    th.Color.OnAccent,
+					},
+				},
+			},
+		}
 		hdr := interact.GestureDetector{
-			OnTap:       c.ui(func() { c.s.SelectSlotHeader(idx) }),
-			OnDoubleTap: c.ui(func() { c.s.ToggleLockSlot(idx) }),
+			OnTap:            c.ui(func() { c.s.SelectSingleSlot(idx) }),
+			OnSecondaryTapAt: func(layout.Tap) { c.SetState(func() { c.s.DefineSlot(idx) }) },
 			Child: basic.Container{
 				Color:   hdrBg,
 				Border:  paint.Stroke{Width: 1, Color: hdrBorder},
 				Radius:  5,
-				Padding: geom.Insets{Left: 7, Right: 7, Top: 5, Bottom: 5},
+				Padding: geom.Insets{Left: 6, Right: 7, Top: 5, Bottom: 5},
 				Child: basic.Column{Size: layout.MainMin, Cross: layout.CrossStart, Spacing: 1, Children: []gowaku.Widget{
-					basic.Text{Content: slot.Text, Style: text.Style{Size: szBody, Weight: 700, Color: th.Color.Ink}},
+					basic.Row{Size: layout.MainMin, Spacing: 4, Cross: layout.CrossCenter, Children: []gowaku.Widget{
+						checkBox,
+						basic.Text{Content: slot.Text, Style: text.Style{Size: szBody, Weight: 700, Color: th.Color.Ink}},
+					}},
 					basic.Text{Content: fmt.Sprintf("%s · %s", badge, slot.Rel), Style: text.Style{Size: szTiny, Color: th.Color.Ink2}},
 				}},
 			},
@@ -732,7 +1232,8 @@ func (c *composeState) latticeView(th *theme.Theme, muted text.Style) gowaku.Wid
 					OnEnter: c.ui(func() { c.s.HoverWord(idx, opt.ID) }),
 					OnExit:  c.ui(c.s.ClearHover),
 					Child: interact.GestureDetector{
-						OnTap: c.ui(func() { c.s.ToggleWord(idx, opt.ID) }),
+						OnTap:            c.ui(func() { c.s.ToggleWord(idx, opt.ID) }),
+						OnSecondaryTapAt: func(layout.Tap) { c.SetState(func() { c.s.DefineWordOption(idx, opt.ID) }) },
 						Child: basic.Container{
 							Color:   bg,
 							Border:  paint.Stroke{Width: 1, Color: bCol},
@@ -751,12 +1252,12 @@ func (c *composeState) latticeView(th *theme.Theme, muted text.Style) gowaku.Wid
 			}
 		}
 
-		colW := float32(92)
-		if len(slot.Text) > 10 || slot.Locked {
-			colW = 118
+		colW := float32(106)
+		if len(slot.Text) > 9 || slot.Locked {
+			colW = 132
 		}
 		if len(slot.Options) == 0 && !slot.Locked {
-			colW = 64
+			colW = 78
 		}
 		totalW += colW + 6
 		cols = append(cols, basic.SizedBox{
@@ -769,7 +1270,7 @@ func (c *composeState) latticeView(th *theme.Theme, muted text.Style) gowaku.Wid
 	}
 
 	return basic.Column{Cross: layout.CrossStretch, Spacing: 4, Children: []gowaku.Widget{
-		basic.Text{Content: "Word Lattice (hover option to preview · click word to swap · click two headers to select & reconsider a phrase · double-click to lock):", Style: muted},
+		basic.Text{Content: "Word Lattice (click word to select single word · check boxes to select phrase range · click again to clear · right-click or D to define):", Style: muted},
 		basic.Expanded{Child: basic.Scroll{
 			Horizontal: true,
 			Controller: &c.latticeHScroll,
@@ -924,7 +1425,8 @@ func (c *composeState) diagramView(th *theme.Theme, muted text.Style, compact bo
 				c.s.DiagramSlot = i
 				c.s.SelectSlotHeader(i)
 			}),
-			OnDoubleTap: c.ui(func() { c.s.ToggleLockSlot(i) }),
+			OnDoubleTap:      c.ui(func() { c.s.ToggleLockSlot(i) }),
+			OnSecondaryTapAt: func(layout.Tap) { c.SetState(func() { c.s.DefineSlot(i) }) },
 			Child: basic.Container{
 				Width:   nodeW,
 				Height:  nodeH,
@@ -975,6 +1477,7 @@ func (c *composeState) diagramView(th *theme.Theme, muted text.Style, compact bo
 		sl := c.s.Plan.Slots[c.s.DiagramSlot]
 		drawerItems = append(drawerItems,
 			c.btn(lockBtnLabel(sl), control.ButtonQuiet, c.ui(func() { c.s.ToggleLockSlot(c.s.DiagramSlot) })),
+			c.btn("Define "+sl.Text, control.ButtonQuiet, c.ui(func() { c.s.DefineSlot(c.s.DiagramSlot) })),
 		)
 		for _, opt := range sl.Options {
 			opt := opt
@@ -1070,7 +1573,7 @@ func (c *composeState) inspectorPane(th *theme.Theme, body, muted text.Style) go
 					Value: c.s.RewriteDraft,
 					OnChange: func(v string) {
 						if v != c.s.RewriteDraft {
-							c.SetState(func() { c.s.RewriteDraft = v })
+							c.SetState(func() { c.s.UpdateRewriteDraft(v) })
 						}
 					},
 					OnFocus: func(focused bool) {
@@ -1091,6 +1594,9 @@ func (c *composeState) inspectorPane(th *theme.Theme, body, muted text.Style) go
 								c.SetState(func() { c.s.LockDraft = v })
 							}
 						},
+						OnSubmit: func(v string) {
+							c.SetState(func() { c.s.LockGlobalPhrase(v) })
+						},
 						OnFocus: func(focused bool) {
 							if focused != c.s.LockFocus {
 								c.SetState(func() { c.s.LockFocus = focused })
@@ -1100,11 +1606,53 @@ func (c *composeState) inspectorPane(th *theme.Theme, body, muted text.Style) go
 					c.btn("Lock", control.ButtonQuiet, c.ui(func() { c.s.LockGlobalPhrase(c.s.LockDraft) })),
 				}},
 				basic.Wrap{Spacing: 4, RunSpacing: 4, Children: lockChips},
+				c.scoreFindingsSection(th, muted),
 				basic.Text{Content: fmt.Sprintf("Paragraph Seams (%d):", len(c.s.Seams)), Style: text.Style{Size: szSmall, Weight: 700, Color: th.Color.Ink}},
 				basic.Column{Size: layout.MainMin, Cross: layout.CrossStretch, Spacing: 4, Children: seamWidgets},
 			},
 		}},
 	}
+}
+
+func (c *composeState) scoreFindingsSection(th *theme.Theme, muted text.Style) gowaku.Widget {
+	if c.s.Plan == nil {
+		return basic.SizedBox{}
+	}
+	fb := c.s.Plan.Feedback
+	if prev, tag := c.s.ActivePreviewFeedback(); prev != nil && tag == "draft" {
+		fb = *prev
+	}
+	var notes []gowaku.Widget
+	addNotes := func(prefix string, bs BandedScore) {
+		for _, n := range bs.Notes {
+			bg := th.Color.Warning.WithAlpha(0.14)
+			if bs.Tier == BandLow {
+				bg = th.Color.Danger.WithAlpha(0.10)
+			} else if bs.Tier == BandTarget {
+				bg = th.Color.Success.WithAlpha(0.12)
+			}
+			notes = append(notes, basic.Container{
+				Color:   bg,
+				Radius:  4,
+				Padding: geom.Insets{Left: 6, Right: 6, Top: 3, Bottom: 3},
+				Child:   basic.Text{Content: fmt.Sprintf("[%s · %s] %s", prefix, bs.BandLabel, n), Style: text.Style{Size: szTiny, Color: th.Color.Ink}},
+			})
+		}
+	}
+	addNotes("Spell", fb.Spelling)
+	addNotes("Linear", fb.Linear)
+	addNotes("N-gram", fb.Ngram)
+	addNotes("Struct", fb.Structure)
+
+	children := []gowaku.Widget{
+		basic.Text{Content: fmt.Sprintf("Sentence Diagnostics (%d):", len(notes)), Style: text.Style{Size: szSmall, Weight: 700, Color: th.Color.Ink}},
+	}
+	if len(notes) == 0 {
+		children = append(children, basic.Text{Content: "Spelling, Linear, N-gram, and Structure all clean.", Style: muted})
+	} else {
+		children = append(children, notes...)
+	}
+	return basic.Column{Size: layout.MainMin, Cross: layout.CrossStretch, Spacing: 4, Children: children}
 }
 
 func (c *composeState) statusBar(th *theme.Theme, muted text.Style) gowaku.Widget {
@@ -1122,7 +1670,7 @@ func (c *composeState) statusBar(th *theme.Theme, muted text.Style) gowaku.Widge
 		Padding: geom.Insets{Left: 10, Right: 10, Top: 4, Bottom: 4},
 		Child: basic.Row{Spacing: 10, Cross: layout.CrossCenter, Children: []gowaku.Widget{
 			basic.Expanded{Child: basic.Text{Content: c.s.StatusMsg, Style: muted}},
-			basic.Text{Content: c.s.Engine.ParserStatus() + " · " + wnBadge + " · " + embBadge + " · " + fmt.Sprintf("%d tree nodes", len(c.s.Store.Nodes)), Style: muted},
+			basic.Text{Content: c.s.Engine.ParserStatus() + " · " + wnBadge + " · " + c.s.Engine.OEDStatus() + " · " + embBadge + " · " + fmt.Sprintf("%d tree nodes", len(c.s.Store.Nodes)), Style: muted},
 		}},
 	}
 }

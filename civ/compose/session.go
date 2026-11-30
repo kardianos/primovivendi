@@ -53,6 +53,10 @@ type Session struct {
 	HoverText     string
 	HoverSummary  string
 	HoverStarted  time.Time
+	HoverFeedback *SentenceFeedback
+
+	// Live feedback for in-progress Manual Rewrite edits before Ctrl+Enter.
+	DraftFeedback *SentenceFeedback
 
 	// Multi-word phrase selection, sense toggles, search, and weight steering.
 	SelLo             int // -1 when no phrase span is selected
@@ -80,6 +84,19 @@ type Session struct {
 	LockDraft    string
 	LockFocus    bool
 
+	// Inline WordNet + OED dictionary lookup state.
+	DefOpen        bool
+	DefQuery       string
+	DefDraft       string
+	DefFocus       bool
+	DefTab         string // "both" (default), "wordnet", "oed"
+	DefShowQuotes  bool
+	DefShowAllOED  bool
+	DefFollowHover bool
+	DefChips       []string // quick-jump chips (e.g., words of a looked-up phrase)
+	DefWN          lexicon.WordNetDefinition
+	DefOED         lexicon.OEDDefinition
+
 	StatusMsg     string
 	LastTrainInfo string
 }
@@ -105,6 +122,7 @@ func NewSession(eng *Engine, chapter string) (*Session, error) {
 		SelLo:          -1,
 		SelHi:          -1,
 		DisabledSenses: map[int]bool{},
+		DefTab:         "both",
 	}
 	if err := s.LoadChapter(chapter); err != nil {
 		return nil, err
@@ -135,18 +153,111 @@ func (s *Session) LoadChapter(chapter string) error {
 	s.Snapshot = snap
 	s.Store = ds
 	s.ProseBlocks = prose
-	s.ParaPos = 0
-	s.PassNum = 0
-	s.Dir = PassBackward
-	s.SentIdx = 0
-	if len(prose) > 0 {
-		// Backward pass opens on the landing (last) sentence of the paragraph!
-		blk := snap.Blocks[prose[0]]
-		s.SentIdx = len(blk.Sentences) - 1
-	}
-	s.StatusMsg = fmt.Sprintf("Loaded %s (snapshot %s · %d cached CoreNLP parses)", snap.Chapter, filepath.Base(snapPath), nCached)
+	s.ParaPos, s.SentIdx, s.Dir, s.PassNum = s.initialPosition()
+	s.StatusMsg = fmt.Sprintf("Loaded %s · P%d S%d (%s) (snapshot %s · %d cached CoreNLP parses)",
+		snap.Chapter, s.ParaPos+1, s.SentIdx+1, s.Dir, filepath.Base(snapPath), nCached)
 	s.refreshParagraph()
 	return nil
+}
+
+// isSentenceAccepted reports whether a sentence has been committed/accepted
+// (accepted, kept as is, pinned as landing anchor, or settled). Open and
+// freshly rewritten-but-unaccepted sentences return false.
+func isSentenceAccepted(st *SentenceState) bool {
+	if st == nil {
+		return false
+	}
+	switch st.Status {
+	case "accepted", "kept", "anchored", "settled":
+		return true
+	default:
+		return false
+	}
+}
+
+// initialPosition selects the startup paragraph, sentence, and pass:
+// the first non-accepted paragraph, and within it the first non-accepted
+// sentence in the paragraph's active pass order (Backward Pass end->start by
+// default, or Forward Pass start->end if the paragraph was already in a
+// forward pass with its landing sentence anchored).
+func (s *Session) initialPosition() (paraPos, sentIdx int, dir PassDirection, passNum int) {
+	if len(s.ProseBlocks) == 0 {
+		return 0, 0, PassBackward, 0
+	}
+
+	// 1. Prefer the first non-accepted paragraph that still has a non-accepted sentence.
+	chosen := -1
+	for i, blkIdx := range s.ProseBlocks {
+		blk := s.Snapshot.Blocks[blkIdx]
+		if s.IsParagraphDone(blk.ID) {
+			continue
+		}
+		for _, ss := range blk.Sentences {
+			if !isSentenceAccepted(s.Store.States[ss.ID]) {
+				chosen = i
+				break
+			}
+		}
+		if chosen >= 0 {
+			break
+		}
+	}
+	// 2. Fallback: first paragraph not yet sealed with AcceptParagraph (even if all sentences are accepted).
+	if chosen < 0 {
+		for i, blkIdx := range s.ProseBlocks {
+			blk := s.Snapshot.Blocks[blkIdx]
+			if !s.IsParagraphDone(blk.ID) {
+				chosen = i
+				break
+			}
+		}
+	}
+	// 3. Final fallback: all paragraphs are accepted; open on the first paragraph.
+	if chosen < 0 {
+		chosen = 0
+	}
+
+	blk := s.Snapshot.Blocks[s.ProseBlocks[chosen]]
+	n := len(blk.Sentences)
+	if n == 0 {
+		return chosen, 0, PassBackward, 0
+	}
+
+	// Detect if the user was already working this paragraph in Forward Pass.
+	dir = PassBackward
+	passNum = 0
+	lastDir := ""
+	for i := len(s.Store.Nodes) - 1; i >= 0; i-- {
+		nd := s.Store.Nodes[i]
+		if nd.BlockID == blk.ID && nd.Action != "hover" && nd.Direction != "" {
+			lastDir = nd.Direction
+			break
+		}
+	}
+	landingAccepted := isSentenceAccepted(s.Store.States[blk.Sentences[n-1].ID])
+	if lastDir == string(PassForward) && landingAccepted {
+		dir = PassForward
+		passNum = 1
+	}
+
+	if dir == PassForward {
+		for i := 0; i < n; i++ {
+			if !isSentenceAccepted(s.Store.States[blk.Sentences[i].ID]) {
+				return chosen, i, dir, passNum
+			}
+		}
+		return chosen, 0, dir, passNum
+	}
+
+	// Backward pass (default): walk from landing sentence toward S1 and stop at
+	// the first non-accepted sentence.
+	for i := n - 1; i >= 0; i-- {
+		if !isSentenceAccepted(s.Store.States[blk.Sentences[i].ID]) {
+			return chosen, i, PassBackward, 0
+		}
+	}
+	// All sentences in this unsealed paragraph are accepted; land on S1 in Forward pass.
+	return chosen, 0, PassForward, 1
 }
 
 // ActiveBlock returns the currently selected prose DocBlock.
@@ -218,6 +329,7 @@ func (s *Session) refreshParagraph() {
 		blk.ID, ss.ID, s.SentIdx, st, texts, trees, goal, s.Store.Glossary, s.Store.Weights, s.Dir,
 	)
 	s.RewriteDraft = s.Plan.ActiveText
+	s.DraftFeedback = nil
 	s.DiagramSlot = firstEditableSlot(s.Plan)
 	s.SelLo, s.SelHi = -1, -1
 	s.PhraseOptions = nil
@@ -430,9 +542,11 @@ func (s *Session) HoverStructure(structID string) {
 			s.HoverKind = "struct"
 			s.HoverStructID = structID
 			s.HoverText = st.Text
-			s.HoverSummary = fmt.Sprintf("Preview [%s] · Lin %.0f · Snap %.0f · Period %.0f · Handoff %.0f%% · Score %.1f",
-				st.Label, st.Metrics.Score, st.Cadence.Snap, st.Ngram.PeriodFit, st.TailNext*100, st.Combined)
+			s.HoverSummary = fmt.Sprintf("Preview [%s] · Struct %.0f · Lin %.0f · Period %.0f · Handoff %.0f%% · Score %.1f",
+				st.Label, st.StructScore.Score, st.Metrics.Score, st.Ngram.PeriodFit, st.TailNext*100, st.Combined)
 			s.HoverStarted = time.Now()
+			fb := s.evaluatePreviewFeedback(st.Text, st.Tree, true)
+			s.HoverFeedback = &fb
 			return
 		}
 	}
@@ -454,9 +568,18 @@ func (s *Session) HoverWord(slotIdx int, optID string) {
 			s.HoverSlotIdx = slotIdx
 			s.HoverOptID = optID
 			s.HoverText = opt.CompletedText
-			s.HoverSummary = fmt.Sprintf("Preview [%s -> %s (%s)] · ΔSnap %+.1f · ΔPeriod %+.1f · Sim %.2f · Score %.1f",
-				slot.OrigText, opt.Surface, opt.Relation, opt.DeltaSnap, opt.DeltaNgram, opt.SemSim, opt.Combined)
+			glossHint := ""
+			if opt.Gloss != "" {
+				glossHint = " — " + truncShort(opt.Gloss, 60)
+			}
+			s.HoverSummary = fmt.Sprintf("Preview [%s -> %s (%s)] · ΔSnap %+.1f · ΔPeriod %+.1f · Sim %.2f · Score %.1f%s",
+				slot.OrigText, opt.Surface, opt.Relation, opt.DeltaSnap, opt.DeltaNgram, opt.SemSim, opt.Combined, glossHint)
 			s.HoverStarted = time.Now()
+			fb := s.evaluatePreviewFeedback(opt.CompletedText, nil, true)
+			s.HoverFeedback = &fb
+			if s.DefOpen && s.DefFollowHover {
+				s.DefineWord(opt.Surface, opt.Lemma, slot.POS)
+			}
 			return
 		}
 	}
@@ -475,6 +598,7 @@ func (s *Session) clearHoverNoLog() {
 	s.HoverText = ""
 	s.HoverSummary = ""
 	s.HoverStarted = time.Time{}
+	s.HoverFeedback = nil
 }
 
 func (s *Session) flushHoverLog() {
@@ -516,9 +640,18 @@ func (s *Session) HoverPhrase(optID string) {
 			s.HoverKind = "phrase"
 			s.HoverOptID = optID
 			s.HoverText = opt.CompletedText
-			s.HoverSummary = fmt.Sprintf("Phrase [%q -> %q (%s)] · ΔLin %+.1f · ΔSnap %+.1f · ΔPeriod %+.1f · Sim %.2f · Score %.1f",
-				opt.OrigPhrase, opt.Phrase, opt.Relation, opt.DeltaLinear, opt.DeltaSnap, opt.DeltaNgram, opt.SemSim, opt.Combined)
+			glossHint := ""
+			if opt.Gloss != "" && opt.Gloss != "paired lexical rephrasing" && opt.Gloss != "idiomatic rephrasing" {
+				glossHint = " — " + truncShort(opt.Gloss, 60)
+			}
+			s.HoverSummary = fmt.Sprintf("Phrase [%q -> %q (%s)] · ΔLin %+.1f · ΔSnap %+.1f · ΔPeriod %+.1f · Sim %.2f · Score %.1f%s",
+				opt.OrigPhrase, opt.Phrase, opt.Relation, opt.DeltaLinear, opt.DeltaSnap, opt.DeltaNgram, opt.SemSim, opt.Combined, glossHint)
 			s.HoverStarted = time.Now()
+			fb := s.evaluatePreviewFeedback(opt.CompletedText, nil, true)
+			s.HoverFeedback = &fb
+			if s.DefOpen && s.DefFollowHover {
+				s.DefineWord(opt.Phrase, "", "")
+			}
 			return
 		}
 	}
@@ -541,10 +674,41 @@ func (s *Session) SelectedPhraseText() string {
 	return corenlp.Tidy(strings.Join(parts, " "))
 }
 
-// SelectSlotHeader selects or extends a contiguous multi-word phrase span.
-// Clicking a first slot starts a span; clicking a second slot extends the span
-// to cover everything between them (e.g. click "generation", then click the
-// second "generation" to select "generation to generation").
+// SlotCheckState returns the phrase checkbox state for slotIdx:
+// 0 = unchecked, 1 = half-gray check (single-word anchor), 2 = full range check.
+func (s *Session) SlotCheckState(slotIdx int) int {
+	if !s.HasSelection() || slotIdx < s.SelLo || slotIdx > s.SelHi {
+		return 0
+	}
+	if s.SelLo == s.SelHi {
+		return 1
+	}
+	return 2
+}
+
+// SelectSingleSlot selects only slotIdx as a single-word half-gray anchor (no
+// multi-word range extension). Clicking the same already-anchored single word
+// clears the selection cleanly; clicking any other word moves the single-word
+// selection to that word.
+func (s *Session) SelectSingleSlot(slotIdx int) {
+	if s.Plan == nil || slotIdx < 0 || slotIdx >= len(s.Plan.Slots) {
+		return
+	}
+	if s.HasSelection() && s.SelLo == slotIdx && s.SelHi == slotIdx {
+		s.ClearSelection()
+		return
+	}
+	s.SelLo, s.SelHi = slotIdx, slotIdx
+	s.reconsiderSelectedPhrase()
+}
+
+// SelectSlotHeader toggles or extends the contiguous phrase selection via a
+// slot's integrated checkbox:
+//   - None selected -> half-gray single-word anchor at slotIdx.
+//   - Same single word clicked again -> clears selection cleanly.
+//   - Another box checked -> selects the full range to that slot.
+//   - Endpoint of a multi-word range clicked -> shrinks range by one word.
+//   - Interior of a multi-word range clicked -> clears selection cleanly.
 func (s *Session) SelectSlotHeader(slotIdx int) {
 	if s.Plan == nil || slotIdx < 0 || slotIdx >= len(s.Plan.Slots) {
 		return
@@ -559,9 +723,14 @@ func (s *Session) SelectSlotHeader(slotIdx int) {
 		s.SelLo = slotIdx
 	case slotIdx > s.SelHi:
 		s.SelHi = slotIdx
+	case slotIdx == s.SelLo:
+		s.SelLo++
+	case slotIdx == s.SelHi:
+		s.SelHi--
 	default:
-		// Clicking inside an existing multi-word span restarts at that slot.
-		s.SelLo, s.SelHi = slotIdx, slotIdx
+		// Clicking inside an existing multi-word span clears cleanly so a word never gets stuck.
+		s.ClearSelection()
+		return
 	}
 	s.reconsiderSelectedPhrase()
 }
@@ -1473,6 +1642,307 @@ func (s *Session) NNStatus() string {
 		mode = "OFF"
 	}
 	return fmt.Sprintf("NN:%s (%d pairs)", mode, s.Engine.Ranker.Trained)
+}
+
+// DefineWord pulls up inline WordNet 3.1 + local OED 2nd Edition definitions
+// for word (falling back to lemma / de-inflected bases automatically). If word
+// is a multi-word phrase with no direct phrase entry in either dictionary, it
+// populates quick-jump chips for every constituent word and displays the first
+// content word automatically.
+func (s *Session) DefineWord(word, lemma, ptbPOS string) {
+	q := strings.TrimSpace(strings.Trim(word, ".,;:!?\"'()[]{}«»“”‘’"))
+	if q == "" {
+		return
+	}
+	if s.DefTab == "" {
+		s.DefTab = "both"
+	}
+	s.DefOpen = true
+	s.DefShowAllOED = false
+
+	// Build quick-jump word chips when defining a multi-word phrase; preserve
+	// existing phrase chips if the user just clicked one of them.
+	fields := strings.Fields(q)
+	if len(fields) > 1 {
+		chips := []string{q}
+		seen := map[string]bool{strings.ToLower(q): true}
+		for _, f := range fields {
+			cf := strings.Trim(f, ".,;:!?\"'()[]{}«»“”‘’")
+			if cf == "" || seen[strings.ToLower(cf)] {
+				continue
+			}
+			seen[strings.ToLower(cf)] = true
+			chips = append(chips, cf)
+		}
+		s.DefChips = chips
+	} else if !containsFold(s.DefChips, q) {
+		s.DefChips = nil
+	}
+
+	wn, oed := s.lookupBoth(q, lemma, ptbPOS)
+	displayQ := q
+	// If a multi-word phrase has zero hits in both WordNet and OED, jump to its
+	// first content word while keeping DefChips so all constituent words are 1 click away.
+	if len(fields) > 1 && len(wn.Senses) == 0 && len(oed.Articles) == 0 {
+		if firstW := pickContentWord(fields); firstW != "" {
+			wn, oed = s.lookupBoth(firstW, "", "")
+			displayQ = firstW
+		}
+	}
+
+	s.DefQuery = displayQ
+	s.DefDraft = displayQ
+	s.DefWN = wn
+	s.DefOED = oed
+	s.StatusMsg = fmt.Sprintf("Defined %q · WordNet: %d sense(s) · OED: %d article(s).",
+		displayQ, len(wn.Senses), len(oed.Articles))
+}
+
+func (s *Session) lookupBoth(word, lemma, ptbPOS string) (lexicon.WordNetDefinition, lexicon.OEDDefinition) {
+	var wn lexicon.WordNetDefinition
+	var oed lexicon.OEDDefinition
+	if s.Engine == nil {
+		return wn, oed
+	}
+	if s.Engine.Lex != nil {
+		wn = s.Engine.Lex.DefineWordNet(word, lemma, ptbPOS)
+	}
+	if s.Engine.OED.Ready() {
+		var cands []string
+		if s.Engine.Lex != nil {
+			cands = s.Engine.Lex.CandidateLemmas(word, lemma)
+		} else if lemma != "" {
+			cands = []string{lemma}
+		}
+		oed = s.Engine.OED.Define(word, cands)
+	}
+	return wn, oed
+}
+
+// DefineSlot opens inline definitions for the token/phrase in slotIdx.
+func (s *Session) DefineSlot(slotIdx int) {
+	if s.Plan == nil || slotIdx < 0 || slotIdx >= len(s.Plan.Slots) {
+		return
+	}
+	sl := s.Plan.Slots[slotIdx]
+	s.DefineWord(sl.Text, sl.Lemma, sl.POS)
+}
+
+// DefineWordOption opens inline definitions for one candidate word alternative.
+func (s *Session) DefineWordOption(slotIdx int, optID string) {
+	if s.Plan == nil || slotIdx < 0 || slotIdx >= len(s.Plan.Slots) {
+		return
+	}
+	sl := s.Plan.Slots[slotIdx]
+	for _, opt := range sl.Options {
+		if opt.ID == optID {
+			s.DefineWord(opt.Surface, opt.Lemma, sl.POS)
+			return
+		}
+	}
+}
+
+// DefinePhraseOption opens inline definitions for one candidate phrase alternative.
+func (s *Session) DefinePhraseOption(optID string) {
+	for _, opt := range s.PhraseOptions {
+		if opt.ID == optID {
+			s.DefineWord(opt.Phrase, "", "")
+			return
+		}
+	}
+}
+
+// DefineCurrent defines the currently hovered word/phrase, selected span, or
+// focused diagram slot (bound to shortcut D).
+func (s *Session) DefineCurrent() {
+	switch {
+	case s.HoverKind == "word" && s.HoverOptID != "":
+		s.DefineWordOption(s.HoverSlotIdx, s.HoverOptID)
+	case s.HoverKind == "phrase" && s.HoverOptID != "":
+		s.DefinePhraseOption(s.HoverOptID)
+	case s.HasSelection():
+		if s.SelLo == s.SelHi {
+			s.DefineSlot(s.SelLo)
+		} else {
+			s.DefineWord(s.SelectedPhraseText(), "", "")
+		}
+	case s.Plan != nil && s.DiagramSlot >= 0 && s.DiagramSlot < len(s.Plan.Slots):
+		s.DefineSlot(s.DiagramSlot)
+	default:
+		s.DefOpen = true
+		if s.DefTab == "" {
+			s.DefTab = "both"
+		}
+	}
+}
+
+// ToggleDefOpen shows or hides the inline WordNet + OED definition panel.
+func (s *Session) ToggleDefOpen() {
+	if s.DefOpen {
+		s.CloseDefinitions()
+		return
+	}
+	if s.DefQuery != "" {
+		s.DefOpen = true
+		return
+	}
+	s.DefineCurrent()
+}
+
+// CloseDefinitions closes the inline WordNet + OED definition panel.
+func (s *Session) CloseDefinitions() {
+	s.DefOpen = false
+	s.DefFocus = false
+}
+
+// UpdateRewriteDraft updates the Manual Rewrite editor buffer and live-scores
+// Spelling, Linear, N-gram, and Structure for immediate banded gauge feedback.
+func (s *Session) UpdateRewriteDraft(text string) {
+	s.RewriteDraft = text
+	trimmed := strings.TrimSpace(text)
+	if s.Plan == nil || trimmed == "" || trimmed == strings.TrimSpace(s.Plan.ActiveText) {
+		s.DraftFeedback = nil
+		return
+	}
+	fb := s.evaluatePreviewFeedback(trimmed, nil, true)
+	s.DraftFeedback = &fb
+}
+
+// ActivePreviewFeedback returns whichever live preview (hover candidate or
+// in-progress Manual Rewrite draft) is currently active, plus its source tag.
+func (s *Session) ActivePreviewFeedback() (*SentenceFeedback, string) {
+	if s.HoverFeedback != nil {
+		return s.HoverFeedback, "hover"
+	}
+	if s.DraftFeedback != nil {
+		return s.DraftFeedback, "draft"
+	}
+	return nil, ""
+}
+
+func (s *Session) evaluatePreviewFeedback(text string, tree *corenlp.Tree, fastParse bool) SentenceFeedback {
+	var prevTree, prev2Tree, nextTree *corenlp.Tree
+	_, _, trees := s.ParagraphTexts()
+	if s.SentIdx > 0 && s.SentIdx-1 < len(trees) {
+		prevTree = trees[s.SentIdx-1]
+	}
+	if s.SentIdx > 1 && s.SentIdx-2 < len(trees) {
+		prev2Tree = trees[s.SentIdx-2]
+	}
+	if s.SentIdx+1 < len(trees) {
+		nextTree = trees[s.SentIdx+1]
+	}
+	var goal BackwardGoal
+	if s.Plan != nil {
+		goal = s.Plan.Goal
+	}
+	return s.Engine.EvaluateFeedback(text, tree, prevTree, prev2Tree, nextTree, goal, fastParse)
+}
+
+// FixSpelling replaces a misspelled or British-spelled word in the active
+// sentence, logs a fix_spelling decision node, and recomposes.
+func (s *Session) FixSpelling(badWord, replacement string) {
+	if s.Plan == nil || badWord == "" || replacement == "" {
+		return
+	}
+	_, st := s.ActiveSentence()
+	if st == nil {
+		return
+	}
+	updated, ok := replaceWholeWordOnce(s.Plan.ActiveText, badWord, replacement)
+	if !ok || updated == s.Plan.ActiveText {
+		return
+	}
+	_, _ = s.Store.Append(DecisionNode{
+		BlockID:   s.Plan.BlockID,
+		SentID:    s.Plan.SentID,
+		Pass:      s.PassNum,
+		Direction: string(s.Dir),
+		Action:    "fix_spelling",
+		Text:      updated,
+		StructID:  "as_is",
+		WordSwaps: map[int]string{},
+		Locks:     st.Locks,
+		Note:      fmt.Sprintf("Spelling %q -> %q", badWord, replacement),
+	})
+	s.StatusMsg = fmt.Sprintf("Fixed spelling %q -> %q.", badWord, replacement)
+	s.refreshParagraph()
+}
+
+// FixDraftSpelling replaces a misspelled or British-spelled word inside the
+// live Manual Rewrite draft buffer and re-scores it immediately.
+func (s *Session) FixDraftSpelling(badWord, replacement string) {
+	if badWord == "" || replacement == "" {
+		return
+	}
+	updated, ok := replaceWholeWordOnce(s.RewriteDraft, badWord, replacement)
+	if !ok {
+		return
+	}
+	s.UpdateRewriteDraft(updated)
+	s.StatusMsg = fmt.Sprintf("Fixed rewrite draft spelling %q -> %q.", badWord, replacement)
+}
+
+func replaceWholeWordOnce(text, target, repl string) (string, bool) {
+	if target == "" {
+		return text, false
+	}
+	lowText := strings.ToLower(text)
+	lowTarget := strings.ToLower(target)
+	start := 0
+	for start < len(lowText) {
+		idx := strings.Index(lowText[start:], lowTarget)
+		if idx < 0 {
+			return text, false
+		}
+		abs := start + idx
+		end := abs + len(lowTarget)
+		leftOK := abs == 0 || !isWordCharByte(text[abs-1])
+		rightOK := end == len(text) || !isWordCharByte(text[end])
+		if leftOK && rightOK {
+			return text[:abs] + repl + text[end:], true
+		}
+		start = abs + 1
+	}
+	return text, false
+}
+
+func isWordCharByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func pickContentWord(words []string) string {
+	stop := map[string]bool{
+		"a": true, "an": true, "the": true, "of": true, "to": true, "in": true,
+		"on": true, "at": true, "by": true, "for": true, "from": true, "with": true,
+		"and": true, "or": true, "but": true, "as": true, "into": true, "through": true,
+	}
+	firstAny := ""
+	for _, raw := range words {
+		w := strings.Trim(raw, ".,;:!?\"'()[]{}«»“”‘’")
+		if w == "" {
+			continue
+		}
+		if firstAny == "" {
+			firstAny = w
+		}
+		if !stop[strings.ToLower(w)] && len(w) >= 3 {
+			return w
+		}
+	}
+	return firstAny
+}
+
+func truncShort(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if cut := strings.IndexByte(s, ';'); cut > 12 {
+		s = strings.TrimSpace(s[:cut])
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
 }
 
 var _ = nn.FeatureDim

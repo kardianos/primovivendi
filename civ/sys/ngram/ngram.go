@@ -43,10 +43,11 @@ type phraseHit struct {
 
 // Score summarizes period fit and collocation fluency for a sentence.
 type Score struct {
-	MeanLogFreq float64 `json:"mean_log_freq"`
-	RareWords   int     `json:"rare_words"`
-	CollocScore float64 `json:"colloc_score"`
-	PeriodFit   float64 `json:"period_fit"` // 0..100
+	MeanLogFreq   float64  `json:"mean_log_freq"`
+	RareWords     int      `json:"rare_words"`
+	RareWordList  []string `json:"rare_word_list,omitempty"`
+	CollocScore   float64  `json:"colloc_score"`
+	PeriodFit     float64  `json:"period_fit"` // 0..100
 }
 
 // NewEmpty returns an empty ngram Model (usable in tests or before async load).
@@ -483,6 +484,7 @@ func (m *Model) ScoreSentence(text string) Score {
 	var (
 		sumLog, colSum float64
 		rare, content  int
+		rareList       []string
 		colN, words    int
 		prevH          uint64
 		hasPrev        bool
@@ -508,6 +510,9 @@ func (m *Model) ScoreSentence(text string) Score {
 			r := m.WordRate(w)
 			if r < 0.25 {
 				rare++
+				if len(rareList) < 6 {
+					rareList = append(rareList, strings.ToLower(w))
+				}
 			}
 			sumLog += math.Log10(r + 0.05)
 		}
@@ -537,10 +542,11 @@ func (m *Model) ScoreSentence(text string) Score {
 		fit = 100
 	}
 	return Score{
-		MeanLogFreq: meanLog,
-		RareWords:   rare,
-		CollocScore: colMean,
-		PeriodFit:   fit,
+		MeanLogFreq:  meanLog,
+		RareWords:    rare,
+		RareWordList: rareList,
+		CollocScore:  colMean,
+		PeriodFit:    fit,
 	}
 }
 

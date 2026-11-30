@@ -58,6 +58,7 @@ Commands:
   ui             (default) Open interactive gowaku GUI
                    -chapter NAME          chapter to open (e.g. ch01 or 01_ch01)
                    -view MODE             initial graph view: lattice | diagram | hybrid
+                   -oed-dir DIR           override local OED DICT directory (auto-discovered from GoldenDict / /usr/share/oad)
                    -corenlp-server        use a local StanfordCoreNLPServer for rewrite re-parsing instead
                                           of the pure-Go parser / fallback (opt-in)
                    -profile PATH          periodically write span timing & slow-call profiler log to PATH
@@ -77,7 +78,8 @@ GUI Keyboard Shortcuts (when not typing in a text field):
   J / K          Next / Previous sentence (follows active pass direction)
   N / P          Next / Previous paragraph
   Left / Right   Scroll Word Lattice or Dependency Diagram horizontally
-  Esc            Clear active multi-word phrase selection
+  D              Define hovered/selected word inline (WordNet 3.1 + local OED)
+  Esc            Clear active multi-word phrase selection (or close Definitions)
   A / S / R      Accept / Keep As Is / Reject (reset to base)
   Shift+A        Accept entire paragraph (mark settled/completed) & advance to next paragraph
   Ctrl+Enter     Adopt Manual Rewrite text as the new diagrammed base
@@ -147,6 +149,7 @@ func cmdUI(args []string) error {
 	stateFlag := fs.String("state", "", "compose state directory (default civ/notes/compose)")
 	chapFlag := fs.String("chapter", "", "chapter to open (e.g. ch01 or 01_ch01)")
 	viewFlag := fs.String("view", "lattice", "initial graph view: lattice | diagram | hybrid")
+	oedFlag := fs.String("oed-dir", "", "override local OED DICT directory (oed.index + oed.dict)")
 	corenlpFlag := fs.Bool("corenlp-server", false, "opt in to the local StanfordCoreNLPServer for re-parsing instead of the pure-Go parser")
 	profileFlag := fs.String("profile", "", "write periodic span profiling report to this file path")
 	profileInt := fs.Duration("profile-interval", 5*time.Second, "interval between periodic profiler flushes")
@@ -172,6 +175,17 @@ func cmdUI(args []string) error {
 	eng, err := NewEngine(root, *stateFlag, false)
 	if err != nil {
 		return err
+	}
+	defer eng.Close()
+	if *oedFlag != "" {
+		oed, err := lexicon.OpenOED(*oedFlag)
+		if err != nil {
+			return fmt.Errorf("open OED at %s: %w", *oedFlag, err)
+		}
+		if eng.OED != nil {
+			_ = eng.OED.Close()
+		}
+		eng.OED = oed
 	}
 	go eng.Ngram.LoadRefCorpus(root)
 	go eng.Ngram.LoadUnigrams(root)
@@ -299,6 +313,7 @@ func cmdPasses(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer eng.Close()
 	sess, err := NewSession(eng, *chapFlag)
 	if err != nil {
 		return err
@@ -344,6 +359,7 @@ func cmdTrain(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer eng.Close()
 	stats, err := eng.TrainFromDecisions()
 	if err != nil {
 		return err

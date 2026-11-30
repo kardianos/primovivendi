@@ -390,12 +390,71 @@ func TestAcceptParagraphSealsBlockAndPersists(t *testing.T) {
 		t.Fatalf("expected auto-advance to ParaPos 1, got %d", sess.ParaPos)
 	}
 
-	// Reload from disk and verify paragraph completion persisted!
+	// Reload from disk and verify paragraph completion persisted and startup skips P1 to P2!
 	sess2, err := NewSession(eng, "ch01")
 	if err != nil {
 		t.Fatalf("reload NewSession: %v", err)
 	}
 	if !sess2.IsParagraphDone(p1ID) {
 		t.Fatal("expected P1 completed state to persist across reload from JSONL")
+	}
+	if sess2.ParaPos != 1 || sess2.SentIdx != 0 {
+		t.Fatalf("expected reload to start on first non-accepted paragraph P2 S1, got ParaPos=%d SentIdx=%d", sess2.ParaPos, sess2.SentIdx)
+	}
+}
+
+func TestStartupResumesFirstNonAcceptedParagraphAndSentence(t *testing.T) {
+	root := t.TempDir()
+	chapDir := filepath.Join(root, "civ", "chapters")
+	if err := os.MkdirAll(chapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	md := "# Chapter One\n\nFirst para one. First para two.\n\nSecond para one. Second para two. Second para three. Second para four.\n\nThird para opens.\n"
+	if err := os.WriteFile(filepath.Join(chapDir, "01_ch01.md"), []byte(md), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(root, "civ", "notes", "compose")
+	eng, err := NewEngine(root, stateDir, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	sess, err := NewSession(eng, "ch01")
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	// Accept P1 completely -> moves to P2 (4 sentences, backward pass starting at S4 index 3).
+	sess.AcceptParagraph()
+	if sess.ParaPos != 1 || sess.SentIdx != 3 {
+		t.Fatalf("expected P2 S4 (idx 3), got ParaPos=%d SentIdx=%d", sess.ParaPos, sess.SentIdx)
+	}
+	// Accept S4 (idx 3) and S3 (idx 2) in Backward Pass, leaving S2 (idx 1) and S1 (idx 0) open.
+	sess.Accept()
+	sess.Accept()
+	if sess.SentIdx != 1 {
+		t.Fatalf("expected S2 (idx 1) after accepting S4 and S3, got %d", sess.SentIdx)
+	}
+
+	// Reopen session from disk -> must skip accepted P1, land on P2, on first non-accepted sentence S2 (idx 1)!
+	reloaded, err := NewSession(eng, "ch01")
+	if err != nil {
+		t.Fatalf("reload NewSession: %v", err)
+	}
+	if reloaded.ParaPos != 1 || reloaded.SentIdx != 1 || reloaded.Dir != PassBackward {
+		t.Fatalf("expected startup on P2 S2 (ParaPos=1 SentIdx=1 backward), got ParaPos=%d SentIdx=%d dir=%s",
+			reloaded.ParaPos, reloaded.SentIdx, reloaded.Dir)
+	}
+
+	// If S3 was manually rewritten (not yet re-accepted), startup should land on S3 (idx 2) first.
+	reloaded.JumpSentence(2)
+	reloaded.ApplyManualRewrite("Second para three rewritten.")
+	reloaded2, err := NewSession(eng, "ch01")
+	if err != nil {
+		t.Fatalf("reload2 NewSession: %v", err)
+	}
+	if reloaded2.ParaPos != 1 || reloaded2.SentIdx != 2 {
+		t.Fatalf("expected startup to resume on unaccepted rewritten S3 (idx 2), got ParaPos=%d SentIdx=%d",
+			reloaded2.ParaPos, reloaded2.SentIdx)
 	}
 }

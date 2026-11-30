@@ -36,6 +36,7 @@ type WordSlot struct {
 	Locked     bool         `json:"locked"`
 	LockReason string       `json:"lock_reason,omitempty"`
 	Swapped    bool         `json:"swapped"`
+	SpellKind  string       `json:"spell_kind,omitempty"` // "", "british", "typo"
 	Options    []WordOption `json:"options,omitempty"`
 }
 
@@ -83,6 +84,7 @@ type ScoredStructure struct {
 	linear.StructureOption
 	Cadence      cadence.SentenceMetrics `json:"cadence"`
 	Ngram        ngram.Score             `json:"ngram"`
+	StructScore  StructureMetrics        `json:"struct_score"`
 	GivenNewPrev float64                 `json:"given_new_prev"`
 	TailNext     float64                 `json:"tail_next"`
 	SemSimOrig   float64                 `json:"sem_sim_orig"`
@@ -111,6 +113,7 @@ type SentencePlan struct {
 	Metrics      linear.Metrics
 	Cadence      cadence.SentenceMetrics
 	Ngram        ngram.Score
+	Feedback     SentenceFeedback
 }
 
 // Engine ties together the parsers, WordNet/lexicons, ngram, cadence, BGE-small
@@ -119,6 +122,8 @@ type Engine struct {
 	Root     string
 	StateDir string
 	Lex      *lexicon.Bundle
+	Spell    *lexicon.SpellChecker
+	OED      *lexicon.OEDDict
 	Ngram    *ngram.Model
 	Embed    *embed.Engine
 	CoreNLP  *corenlp.Server
@@ -149,6 +154,8 @@ func NewEngine(root, stateDir string, loadUnigrams bool) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	spell := lexicon.NewSpellChecker(lex)
+	oed := lexicon.OpenDefaultOED(root)
 	doneNg := prof.Span("ngram.load")
 	ng := ngram.Load(root, !loadUnigrams)
 	doneNg()
@@ -168,6 +175,8 @@ func NewEngine(root, stateDir string, loadUnigrams bool) (*Engine, error) {
 		Root:        root,
 		StateDir:    stateDir,
 		Lex:         lex,
+		Spell:       spell,
+		OED:         oed,
 		Ngram:       ng,
 		Embed:       emb,
 		CoreNLP:     srv,
@@ -182,6 +191,21 @@ func NewEngine(root, stateDir string, loadUnigrams bool) (*Engine, error) {
 		e.Ranker = nn.NewRanker(20261125)
 	}
 	return e, nil
+}
+
+// Close releases any open file handles held by the engine (such as the local OED).
+func (e *Engine) Close() {
+	if e != nil && e.OED != nil {
+		_ = e.OED.Close()
+	}
+}
+
+// OEDStatus returns a concise status-bar badge describing local OED availability.
+func (e *Engine) OEDStatus() string {
+	if e != nil && e.OED.Ready() {
+		return "OED 2nd Ed."
+	}
+	return "OED: off"
 }
 
 // ModelPath returns the local .safetensors file path for the trained NN ranker.
@@ -248,6 +272,26 @@ func (e *Engine) ParseSentence(text string) *corenlp.Tree {
 	}
 	e.cachedTrees[norm] = tr
 	return tr
+}
+
+// ParseSentenceFast parses text without blocking on a remote CoreNLP HTTP
+// server: it serves from the in-memory tree cache first, then runs the
+// sub-millisecond pure-Go parser when loaded (caching its tree so a later
+// commit reuses the exact same parse), and falls back to ParseFallback only
+// when no local parser is available.
+func (e *Engine) ParseSentenceFast(text string) *corenlp.Tree {
+	if e == nil {
+		return corenlp.ParseFallback(text)
+	}
+	norm := normalizeMatch(text)
+	if tr, ok := e.cachedTrees[norm]; ok {
+		prof.Count("corenlp.tree_cache_hit")
+		return tr
+	}
+	if e.Parser != nil {
+		return e.ParseSentence(norm)
+	}
+	return corenlp.ParseFallback(norm)
 }
 
 // ParserStatus is the status-bar badge of the parser backend: which backend
@@ -407,9 +451,12 @@ func (e *Engine) BuildSentencePlan(
 	baseTree := e.ParseSentence(baseText)
 	locks := EffectiveLocks(baseTree, state.Locks, glossary)
 
-	var prevTree, nextTree *corenlp.Tree
+	var prevTree, prev2Tree, nextTree *corenlp.Tree
 	if sentIdx > 0 && sentIdx-1 < len(paraTrees) {
 		prevTree = paraTrees[sentIdx-1]
+	}
+	if sentIdx > 1 && sentIdx-2 < len(paraTrees) {
+		prev2Tree = paraTrees[sentIdx-2]
 	}
 	if sentIdx+1 < len(paraTrees) {
 		nextTree = paraTrees[sentIdx+1]
@@ -473,6 +520,7 @@ func (e *Engine) BuildSentencePlan(
 			StructureOption: so,
 			Cadence:         cad,
 			Ngram:           ng,
+			StructScore:     ScoreSentenceStructure(so.Tree, so.Metrics, cad, prevTree, prev2Tree, nextTree, goal),
 			GivenNewPrev:    gnPrev,
 			TailNext:        tailNext,
 			SemSimOrig:      simOrig,
@@ -653,6 +701,26 @@ func (e *Engine) BuildSentencePlan(
 	if len(toPrefetch) > 0 && e.Embed != nil {
 		e.Embed.Prefetch(toPrefetch)
 	}
+	activeFbTree := activeTree
+	if len(state.WordSwaps) > 0 {
+		activeFbTree = e.ParseSentence(activeText)
+	}
+	feedback := e.EvaluateFeedback(activeText, activeFbTree, prevTree, prev2Tree, nextTree, goal, false)
+	if len(feedback.SpellRep.Issues) > 0 {
+		spellKind := make(map[string]string, len(feedback.SpellRep.Issues))
+		for _, iss := range feedback.SpellRep.Issues {
+			spellKind[strings.ToLower(iss.Word)] = iss.Kind
+		}
+		for si := range slots {
+			if slots[si].Locked {
+				continue
+			}
+			w := strings.ToLower(strings.Trim(slots[si].Text, ".,;:!?\"'()[]{}"))
+			if k, ok := spellKind[w]; ok {
+				slots[si].SpellKind = k
+			}
+		}
+	}
 	return &SentencePlan{
 		BlockID:      blockID,
 		SentID:       sentID,
@@ -668,6 +736,7 @@ func (e *Engine) BuildSentencePlan(
 		Metrics:      activeLin,
 		Cadence:      activeCad,
 		Ngram:        activeNg,
+		Feedback:     feedback,
 	}
 }
 
@@ -848,7 +917,7 @@ func (e *Engine) ReconsiderPhrase(
 		if lexicon.HasAdjacentRepeat(completed) {
 			continue
 		}
-		candTree := corenlp.ParseFallback(completed)
+		candTree := e.ParseSentenceFast(completed)
 		candLin := linear.Score(candTree)
 		candCad := cadence.ScoreSentence(completed, e.Lex)
 		candNg := e.Ngram.ScoreSentence(completed)
