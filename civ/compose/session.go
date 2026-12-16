@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -18,9 +19,11 @@ import (
 type ViewMode int
 
 const (
-	ViewLattice ViewMode = iota // (1) Horizontal token/phrase lattice (default)
-	ViewDiagram                 // (2) Dependency syntax diagram with drawn edges
-	ViewHybrid                  // (3) Compact dependency diagram + horizontal word lattice
+	ViewLattice   ViewMode = iota // (1) Horizontal token/phrase lattice (default)
+	ViewDiagram                   // (2) Dependency syntax diagram with drawn edges
+	ViewHybrid                    // (3) Compact dependency diagram + horizontal word lattice
+	ViewParagraph                 // (4) Paragraph / multi-sentence evaluation, structural suggestions & live editor
+	ViewChapter                   // (5) Whole-chapter evaluation, heatmap, redundancy & paragraph split/merge/reorder
 )
 
 // Session is the headless UI controller for civ/compose, managing chapter
@@ -57,6 +60,30 @@ type Session struct {
 
 	// Live feedback for in-progress Manual Rewrite edits before Ctrl+Enter.
 	DraftFeedback *SentenceFeedback
+
+	// Paragraph / Multi-Sentence Mode (ViewParagraph) state:
+	// - ParaSelLo..ParaSelHi selects a contiguous sentence span (defaults to full paragraph)
+	// - ParaEval holds the 5-dimension paragraph evaluation (Flow, Rhythm, Economy, Grounding, Mechanics)
+	// - ParaOptions holds deterministic structural/logical rewrites scoped to ParaSelLo..ParaSelHi
+	// - ParaDraft / ParaDraftEval power the live-scored multi-sentence direct text editor
+	ParaSelLo         int
+	ParaSelHi         int
+	ParaEval          *ParagraphFeedback
+	ParaOptions       []ParagraphOption
+	ParaHoverOptID    string
+	ParaHoverEval     *ParagraphFeedback
+	ParaDraft         string
+	ParaDraftFocus    bool
+	ParaDraftEval     *ParagraphFeedback
+	ParaDraftDirty    bool
+	ParaDraftScopeLo  int
+	ParaDraftScopeHi  int
+
+	// Chapter Mode (ViewChapter) state:
+	ChapEval        *ChapterFeedback
+	ChapSplitParaID string          // block ID currently showing inline split-point buttons (or "")
+	ChapHoverNote   string          // non-layout-shifting status note
+	ChapPreviewIDs  map[string]bool // checked editorial suggestion IDs shown in Full-Chapter Preview
 
 	// Multi-word phrase selection, sense toggles, search, and weight steering.
 	SelLo             int // -1 when no phrase span is selected
@@ -104,6 +131,24 @@ type Session struct {
 	DefWN          lexicon.WordNetDefinition
 	DefOED         lexicon.OEDDefinition
 
+	// Guided AI Regeneration (Grok Responses API + local score_prose tool) state:
+	RegenBgDraft    string
+	RegenBgFocus    bool
+	RegenModelDraft string
+	RegenModelFocus bool
+	RegenRunning    bool
+	RegenSeq        int
+	RegenCancel     context.CancelFunc
+	RegenStatus     string
+	RegenError      string
+	RegenScopeMode  string // "sentence" or "paragraph"
+	RegenScopeBlock string
+	RegenScopeLo    int
+	RegenScopeHi    int
+	RegenCands      []RegenCandidate
+	RegenMeta       string
+	RegenHoverID    string
+
 	StatusMsg     string
 	LastTrainInfo string
 }
@@ -121,15 +166,16 @@ func NewSession(eng *Engine, chapter string) (*Session, error) {
 		chapter = chaps[0]
 	}
 	s := &Session{
-		Engine:         eng,
-		Chapters:       chaps,
-		PassNum:        0,
-		Dir:            PassBackward,
-		View:           ViewLattice,
-		SelLo:          -1,
-		SelHi:          -1,
-		DisabledSenses: map[int]bool{},
-		DefTab:         "both",
+		Engine:          eng,
+		Chapters:        chaps,
+		PassNum:         0,
+		Dir:             PassBackward,
+		View:            ViewLattice,
+		SelLo:           -1,
+		SelHi:           -1,
+		DisabledSenses:  map[int]bool{},
+		DefTab:          "both",
+		RegenModelDraft: eng.GenCfg.Model,
 	}
 	if err := s.LoadChapter(chapter); err != nil {
 		return nil, err
@@ -150,21 +196,33 @@ func (s *Session) LoadChapter(chapter string) error {
 	}
 	nCached := s.Engine.PreloadChapterCoreNLP(snap.Chapter)
 
-	var prose []int
-	for i, blk := range snap.Blocks {
-		if blk.Kind == "prose" && len(blk.Sentences) > 0 {
-			prose = append(prose, i)
-		}
-	}
 	s.Chapter = snap.Chapter
 	s.Snapshot = snap
 	s.Store = ds
-	s.ProseBlocks = prose
+	s.syncProseBlocks()
 	s.ParaPos, s.SentIdx, s.Dir, s.PassNum = s.initialPosition()
 	s.StatusMsg = fmt.Sprintf("Loaded %s · P%d S%d (%s) (snapshot %s · %d cached CoreNLP parses)",
 		snap.Chapter, s.ParaPos+1, s.SentIdx+1, s.Dir, filepath.Base(snapPath), nCached)
 	s.refreshParagraph()
+	if s.View == ViewChapter {
+		s.RefreshChapterEval()
+	}
 	return nil
+}
+
+// syncProseBlocks recomputes ProseBlocks indices against EffectiveBlocks(Snapshot).
+func (s *Session) syncProseBlocks() {
+	blocks := s.Store.EffectiveBlocks(s.Snapshot)
+	var prose []int
+	for i, blk := range blocks {
+		if blk.Kind == "prose" && len(s.Store.BlockSentences(blk)) > 0 {
+			prose = append(prose, i)
+		}
+	}
+	s.ProseBlocks = prose
+	if s.ParaPos >= len(prose) {
+		s.ParaPos = max(0, len(prose)-1)
+	}
 }
 
 // isSentenceAccepted reports whether a sentence has been committed/accepted
@@ -193,13 +251,14 @@ func (s *Session) initialPosition() (paraPos, sentIdx int, dir PassDirection, pa
 	}
 
 	// 1. Prefer the first non-accepted paragraph that still has a non-accepted sentence.
+	blocks := s.Store.EffectiveBlocks(s.Snapshot)
 	chosen := -1
 	for i, blkIdx := range s.ProseBlocks {
-		blk := s.Snapshot.Blocks[blkIdx]
+		blk := blocks[blkIdx]
 		if s.IsParagraphDone(blk.ID) {
 			continue
 		}
-		for _, ss := range blk.Sentences {
+		for _, ss := range s.Store.BlockSentences(blk) {
 			if !isSentenceAccepted(s.Store.States[ss.ID]) {
 				chosen = i
 				break
@@ -212,7 +271,7 @@ func (s *Session) initialPosition() (paraPos, sentIdx int, dir PassDirection, pa
 	// 2. Fallback: first paragraph not yet sealed with AcceptParagraph (even if all sentences are accepted).
 	if chosen < 0 {
 		for i, blkIdx := range s.ProseBlocks {
-			blk := s.Snapshot.Blocks[blkIdx]
+			blk := blocks[blkIdx]
 			if !s.IsParagraphDone(blk.ID) {
 				chosen = i
 				break
@@ -224,8 +283,9 @@ func (s *Session) initialPosition() (paraPos, sentIdx int, dir PassDirection, pa
 		chosen = 0
 	}
 
-	blk := s.Snapshot.Blocks[s.ProseBlocks[chosen]]
-	n := len(blk.Sentences)
+	blk := blocks[s.ProseBlocks[chosen]]
+	blkSents := s.Store.BlockSentences(blk)
+	n := len(blkSents)
 	if n == 0 {
 		return chosen, 0, PassBackward, 0
 	}
@@ -241,7 +301,7 @@ func (s *Session) initialPosition() (paraPos, sentIdx int, dir PassDirection, pa
 			break
 		}
 	}
-	landingAccepted := isSentenceAccepted(s.Store.States[blk.Sentences[n-1].ID])
+	landingAccepted := isSentenceAccepted(s.Store.States[blkSents[n-1].ID])
 	if lastDir == string(PassForward) && landingAccepted {
 		dir = PassForward
 		passNum = 1
@@ -249,7 +309,7 @@ func (s *Session) initialPosition() (paraPos, sentIdx int, dir PassDirection, pa
 
 	if dir == PassForward {
 		for i := 0; i < n; i++ {
-			if !isSentenceAccepted(s.Store.States[blk.Sentences[i].ID]) {
+			if !isSentenceAccepted(s.Store.States[blkSents[i].ID]) {
 				return chosen, i, dir, passNum
 			}
 		}
@@ -259,7 +319,7 @@ func (s *Session) initialPosition() (paraPos, sentIdx int, dir PassDirection, pa
 	// Backward pass (default): walk from landing sentence toward S1 and stop at
 	// the first non-accepted sentence.
 	for i := n - 1; i >= 0; i-- {
-		if !isSentenceAccepted(s.Store.States[blk.Sentences[i].ID]) {
+		if !isSentenceAccepted(s.Store.States[blkSents[i].ID]) {
 			return chosen, i, PassBackward, 0
 		}
 	}
@@ -272,30 +332,45 @@ func (s *Session) ActiveBlock() *DocBlock {
 	if s.Snapshot == nil || s.ParaPos < 0 || s.ParaPos >= len(s.ProseBlocks) {
 		return nil
 	}
-	return &s.Snapshot.Blocks[s.ProseBlocks[s.ParaPos]]
+	blocks := s.Store.EffectiveBlocks(s.Snapshot)
+	idx := s.ProseBlocks[s.ParaPos]
+	if idx < 0 || idx >= len(blocks) {
+		return nil
+	}
+	return &blocks[idx]
+}
+
+// ActiveBlockSentences returns the active sentence list for the current paragraph
+// (honoring Paragraph Mode merge/split/reorder/direct edits when present).
+func (s *Session) ActiveBlockSentences() []SnapSentence {
+	blk := s.ActiveBlock()
+	if blk == nil {
+		return nil
+	}
+	return s.Store.BlockSentences(*blk)
 }
 
 // ActiveSentence returns the snapshot sentence and current materialized state.
 func (s *Session) ActiveSentence() (*SnapSentence, *SentenceState) {
-	blk := s.ActiveBlock()
-	if blk == nil || s.SentIdx < 0 || s.SentIdx >= len(blk.Sentences) {
+	sents := s.ActiveBlockSentences()
+	if len(sents) == 0 || s.SentIdx < 0 || s.SentIdx >= len(sents) {
 		return nil, nil
 	}
-	ss := &blk.Sentences[s.SentIdx]
+	ss := sents[s.SentIdx]
 	st := s.Store.States[ss.ID]
-	return ss, st
+	return &ss, st
 }
 
 // ParagraphTexts returns the current working text of every sentence in the active paragraph.
 func (s *Session) ParagraphTexts() ([]string, []string, []*corenlp.Tree) {
-	blk := s.ActiveBlock()
-	if blk == nil {
+	sents := s.ActiveBlockSentences()
+	if len(sents) == 0 {
 		return nil, nil, nil
 	}
-	ids := make([]string, len(blk.Sentences))
-	texts := make([]string, len(blk.Sentences))
-	trees := make([]*corenlp.Tree, len(blk.Sentences))
-	for i, ss := range blk.Sentences {
+	ids := make([]string, len(sents))
+	texts := make([]string, len(sents))
+	trees := make([]*corenlp.Tree, len(sents))
+	for i, ss := range sents {
 		ids[i] = ss.ID
 		t := ss.Text
 		if st, ok := s.Store.States[ss.ID]; ok && st.CurrentText != "" {
@@ -311,17 +386,20 @@ func (s *Session) refreshParagraph() {
 	defer prof.Span("session.refresh_paragraph")()
 	s.clearHoverNoLog()
 	blk := s.ActiveBlock()
-	if blk == nil || len(blk.Sentences) == 0 {
+	blkSents := s.ActiveBlockSentences()
+	if blk == nil || len(blkSents) == 0 {
 		s.Plan = nil
 		s.Goals = nil
 		s.Seams = nil
+		s.ParaEval = nil
+		s.ParaOptions = nil
 		return
 	}
 	if s.SentIdx < 0 {
 		s.SentIdx = 0
 	}
-	if s.SentIdx >= len(blk.Sentences) {
-		s.SentIdx = len(blk.Sentences) - 1
+	if s.SentIdx >= len(blkSents) {
+		s.SentIdx = len(blkSents) - 1
 	}
 	ids, texts, trees := s.ParagraphTexts()
 	s.Goals = ComputeBackwardGoals(texts, trees, s.Engine.Embed)
@@ -346,6 +424,9 @@ func (s *Session) refreshParagraph() {
 	s.Expand2Hop = false
 	s.PhraseSearchDraft = ""
 	s.CustomPhraseDraft = ""
+
+	// Keep Paragraph Mode evaluation & options fresh when active (or clamp span cleanly).
+	s.refreshParagraphMode(ids, texts, trees)
 }
 
 func firstEditableSlot(p *SentencePlan) int {
@@ -364,12 +445,13 @@ func firstEditableSlot(p *SentencePlan) int {
 // (start->end solving toward goals), and Loop Pass (exception-driven seams).
 func (s *Session) SetPass(dir PassDirection) {
 	blk := s.ActiveBlock()
+	blkSents := s.ActiveBlockSentences()
 	s.Dir = dir
 	switch dir {
 	case PassBackward:
 		s.PassNum = 0
-		if blk != nil && len(blk.Sentences) > 0 {
-			s.SentIdx = len(blk.Sentences) - 1
+		if blk != nil && len(blkSents) > 0 {
+			s.SentIdx = len(blkSents) - 1
 		}
 		s.StatusMsg = "Backward Pass: anchor the landing sentence & lock set phrases, then solve forward."
 	case PassForward:
@@ -392,9 +474,9 @@ func (s *Session) SetPass(dir PassDirection) {
 		}
 		if blk != nil {
 			settled := 0
-			for i, ss := range blk.Sentences {
+			for i, ss := range s.ActiveBlockSentences() {
 				st := s.Store.States[ss.ID]
-				if !flagged[i] && (st.Status == "accepted" || st.Status == "kept" || st.Status == "rewritten" || st.Status == "anchored") {
+				if !flagged[i] && st != nil && (st.Status == "accepted" || st.Status == "kept" || st.Status == "rewritten" || st.Status == "anchored") {
 					_, _ = s.Store.Append(DecisionNode{
 						BlockID:   blk.ID,
 						SentID:    ss.ID,
@@ -423,8 +505,8 @@ func (s *Session) SetPass(dir PassDirection) {
 // NextSentence moves in the direction of the current pass (backward moves
 // end->start, forward moves start->end, loop jumps between flagged seams).
 func (s *Session) NextSentence() {
-	blk := s.ActiveBlock()
-	if blk == nil {
+	blkSents := s.ActiveBlockSentences()
+	if len(blkSents) == 0 {
 		return
 	}
 	switch s.Dir {
@@ -451,7 +533,7 @@ func (s *Session) NextSentence() {
 		}
 		s.NextParagraph()
 	default: // PassForward
-		if s.SentIdx+1 < len(blk.Sentences) {
+		if s.SentIdx+1 < len(blkSents) {
 			s.SentIdx++
 			s.refreshParagraph()
 		} else {
@@ -463,12 +545,12 @@ func (s *Session) NextSentence() {
 
 // PrevSentence steps to the previous sentence within the active paragraph.
 func (s *Session) PrevSentence() {
-	blk := s.ActiveBlock()
-	if blk == nil {
+	blkSents := s.ActiveBlockSentences()
+	if len(blkSents) == 0 {
 		return
 	}
 	if s.Dir == PassBackward {
-		if s.SentIdx+1 < len(blk.Sentences) {
+		if s.SentIdx+1 < len(blkSents) {
 			s.SentIdx++
 			s.refreshParagraph()
 		}
@@ -479,8 +561,8 @@ func (s *Session) PrevSentence() {
 		s.refreshParagraph()
 	} else if s.ParaPos > 0 {
 		s.ParaPos--
-		if prevBlk := s.ActiveBlock(); prevBlk != nil {
-			s.SentIdx = len(prevBlk.Sentences) - 1
+		if prevSents := s.ActiveBlockSentences(); len(prevSents) > 0 {
+			s.SentIdx = len(prevSents) - 1
 		}
 		s.refreshParagraph()
 	}
@@ -492,9 +574,10 @@ func (s *Session) NextParagraph() {
 		s.ParaPos++
 		s.Dir = PassBackward
 		s.PassNum = 0
-		if blk := s.ActiveBlock(); blk != nil {
-			s.SentIdx = len(blk.Sentences) - 1
+		if sents := s.ActiveBlockSentences(); len(sents) > 0 {
+			s.SentIdx = len(sents) - 1
 		}
+		s.resetParaSelection()
 		s.refreshParagraph()
 		s.StatusMsg = fmt.Sprintf("Paragraph %d/%d · Backward Pass started on landing sentence.", s.ParaPos+1, len(s.ProseBlocks))
 	}
@@ -505,6 +588,7 @@ func (s *Session) PrevParagraph() {
 	if s.ParaPos > 0 {
 		s.ParaPos--
 		s.SentIdx = 0
+		s.resetParaSelection()
 		s.refreshParagraph()
 	}
 }
@@ -516,19 +600,20 @@ func (s *Session) JumpParagraph(paraPos int) {
 	}
 	s.ParaPos = paraPos
 	if s.Dir == PassBackward {
-		if blk := s.ActiveBlock(); blk != nil {
-			s.SentIdx = len(blk.Sentences) - 1
+		if sents := s.ActiveBlockSentences(); len(sents) > 0 {
+			s.SentIdx = len(sents) - 1
 		}
 	} else {
 		s.SentIdx = 0
 	}
+	s.resetParaSelection()
 	s.refreshParagraph()
 }
 
 // JumpSentence selects a sentence within the active paragraph.
 func (s *Session) JumpSentence(idx int) {
-	blk := s.ActiveBlock()
-	if blk == nil || idx < 0 || idx >= len(blk.Sentences) {
+	sents := s.ActiveBlockSentences()
+	if idx < 0 || idx >= len(sents) {
 		return
 	}
 	s.SentIdx = idx
@@ -1438,8 +1523,9 @@ func (s *Session) AcceptParagraph() {
 	if blk == nil {
 		return
 	}
+	blkSents := s.ActiveBlockSentences()
 	_, texts, _ := s.ParagraphTexts()
-	for i, ss := range blk.Sentences {
+	for i, ss := range blkSents {
 		st := s.Store.States[ss.ID]
 		txt := ss.Text
 		var structID string
@@ -1483,7 +1569,7 @@ func (s *Session) AcceptParagraph() {
 		Text:            paraText,
 		ParaMetrics:     &pm,
 		OverriddenSeams: seams,
-		Note:            fmt.Sprintf("Paragraph %d sealed (%d sentences, %d overridden seams)", s.ParaPos+1, len(blk.Sentences), len(seams)),
+		Note:            fmt.Sprintf("Paragraph %d sealed (%d sentences, %d overridden seams)", s.ParaPos+1, len(blkSents), len(seams)),
 	})
 
 	if s.ParaPos+1 < len(s.ProseBlocks) {
@@ -1822,6 +1908,10 @@ func (s *Session) OpenDetail(kind string) {
 	if kind != "definitions" {
 		s.DefFocus = false
 	}
+	if kind != "regenerate" {
+		s.RegenBgFocus = false
+		s.RegenModelFocus = false
+	}
 }
 
 // ToggleDetail opens kind if not currently active, or closes that tab if active.
@@ -1856,6 +1946,9 @@ func (s *Session) CloseDetailTab(kind string) {
 	if idx >= 0 {
 		s.DetailTabs = append(s.DetailTabs[:idx], s.DetailTabs[idx+1:]...)
 	}
+	if kind == "chap_preview" {
+		s.ChapPreviewIDs = nil
+	}
 	if s.DetailActive == kind {
 		if len(s.DetailTabs) > 0 {
 			nextIdx := idx - 1
@@ -1875,6 +1968,10 @@ func (s *Session) CloseDetailTab(kind string) {
 	if s.DetailActive != "definitions" {
 		s.DefFocus = false
 	}
+	if s.DetailActive != "regenerate" {
+		s.RegenBgFocus = false
+		s.RegenModelFocus = false
+	}
 }
 
 // CloseAllDetails uniformly closes the entire right-pane Details panel.
@@ -1884,6 +1981,9 @@ func (s *Session) CloseAllDetails() {
 	s.DetailExpanded = false
 	s.DefOpen = false
 	s.DefFocus = false
+	s.RegenBgFocus = false
+	s.RegenModelFocus = false
+	s.ChapPreviewIDs = nil
 }
 
 // FixGrammar applies a 1-click mechanical grammar replacement to the active

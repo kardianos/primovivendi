@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -137,7 +138,10 @@ type Engine struct {
 	UseCoreNLPServer bool
 	Ranker           *nn.Ranker
 	UseNN            bool
+	GenCfg           GenConfig
 
+	treeMu      sync.RWMutex
+	parseMu     sync.Mutex
 	cachedTrees map[string]*corenlp.Tree // text hash -> parsed tree
 	lastParseNS atomic.Int64             // latency of the last Go parse, for the status badge
 }
@@ -182,6 +186,7 @@ func NewEngine(root, stateDir string, loadUnigrams bool) (*Engine, error) {
 		CoreNLP:     srv,
 		Parser:      goParser,
 		UseNN:       true,
+		GenCfg:      DefaultGenConfig(root),
 		cachedTrees: map[string]*corenlp.Tree{},
 	}
 	modelPath := e.ModelPath()
@@ -223,12 +228,14 @@ func (e *Engine) PreloadChapterCoreNLP(chapter string) int {
 		return 0
 	}
 	trees := corenlp.BuildTrees(doc, txt)
+	e.treeMu.Lock()
 	for _, tr := range trees {
 		norm := normalizeMatch(tr.Text)
 		if norm != "" {
 			e.cachedTrees[norm] = tr
 		}
 	}
+	e.treeMu.Unlock()
 	return len(trees)
 }
 
@@ -243,16 +250,20 @@ func normalizeMatch(s string) string {
 // fallback.
 func (e *Engine) ParseSentence(text string) *corenlp.Tree {
 	norm := normalizeMatch(text)
-	if tr, ok := e.cachedTrees[norm]; ok {
+	e.treeMu.RLock()
+	tr, ok := e.cachedTrees[norm]
+	e.treeMu.RUnlock()
+	if ok {
 		prof.Count("corenlp.tree_cache_hit")
 		return tr
 	}
-	var tr *corenlp.Tree
 	switch {
 	case e.Parser != nil:
 		done := prof.SpanDetail("engine.parse_sentence", truncStr(norm, 48))
 		t0 := time.Now()
+		e.parseMu.Lock()
 		tr = e.Parser.ParseSentence(norm)
+		e.parseMu.Unlock()
 		e.lastParseNS.Store(int64(time.Since(t0)))
 		done()
 		prof.Count("parser.go_tree")
@@ -270,7 +281,9 @@ func (e *Engine) ParseSentence(text string) *corenlp.Tree {
 		tr = corenlp.ParseFallback(norm)
 		prof.Count("corenlp.tree_from_fallback")
 	}
+	e.treeMu.Lock()
 	e.cachedTrees[norm] = tr
+	e.treeMu.Unlock()
 	return tr
 }
 
@@ -284,7 +297,10 @@ func (e *Engine) ParseSentenceFast(text string) *corenlp.Tree {
 		return corenlp.ParseFallback(text)
 	}
 	norm := normalizeMatch(text)
-	if tr, ok := e.cachedTrees[norm]; ok {
+	e.treeMu.RLock()
+	tr, ok := e.cachedTrees[norm]
+	e.treeMu.RUnlock()
+	if ok {
 		prof.Count("corenlp.tree_cache_hit")
 		return tr
 	}

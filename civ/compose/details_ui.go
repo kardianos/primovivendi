@@ -30,10 +30,34 @@ func detailTabLabel(kind string) string {
 		return "Structure"
 	case "definitions":
 		return "Definitions"
+	case "regenerate":
+		return "Regenerate"
 	case "diagnostics":
 		return "Diagnostics"
 	case "seams":
 		return "Seams"
+	case "para_flow":
+		return "Flow"
+	case "para_rhythm":
+		return "Rhythm"
+	case "para_economy":
+		return "Economy"
+	case "para_grounding":
+		return "Grounding"
+	case "para_mechanics":
+		return "Mechanics"
+	case "chap_flow":
+		return "Ch. Flow"
+	case "chap_pacing":
+		return "Ch. Pacing"
+	case "chap_redundancy":
+		return "Redundancy"
+	case "chap_grounding":
+		return "Ch. Grounding"
+	case "chap_mechanics":
+		return "Ch. Mechanics"
+	case "chap_preview":
+		return "Preview"
 	default:
 		return kind
 	}
@@ -93,8 +117,32 @@ func (c *composeState) unifiedDetailsPanel(th *theme.Theme, body, muted text.Sty
 		content = c.structureDetailView(th, muted)
 	case "definitions":
 		content = c.definitionsDetailView(th, body, muted)
+	case "regenerate":
+		content = c.regenerateDetailView(th, body, muted)
 	case "seams":
 		content = c.seamsDetailView(th, muted)
+	case "para_flow":
+		content = basic.Scroll{Child: c.paraFlowDetailView(th, muted)}
+	case "para_rhythm":
+		content = basic.Scroll{Child: c.paraRhythmDetailView(th, muted)}
+	case "para_economy":
+		content = basic.Scroll{Child: c.paraEconomyDetailView(th, muted)}
+	case "para_grounding":
+		content = basic.Scroll{Child: c.paraGroundingDetailView(th, muted)}
+	case "para_mechanics":
+		content = basic.Scroll{Child: c.paraMechanicsDetailView(th, muted)}
+	case "chap_flow":
+		content = basic.Scroll{Child: c.chapFlowDetailView(th, muted)}
+	case "chap_pacing":
+		content = basic.Scroll{Child: c.chapPacingDetailView(th, muted)}
+	case "chap_redundancy":
+		content = basic.Scroll{Child: c.chapRedundancyDetailView(th, muted)}
+	case "chap_grounding":
+		content = basic.Scroll{Child: c.chapGroundingDetailView(th, muted)}
+	case "chap_mechanics":
+		content = basic.Scroll{Child: c.chapMechanicsDetailView(th, muted)}
+	case "chap_preview":
+		content = c.chapterFullPreviewDetailView(th, body, muted)
 	default:
 		content = c.diagnosticsDetailView(th, muted)
 	}

@@ -26,14 +26,23 @@ func RebuildChapter(snap *ChapterSnapshot, ds *DecisionStore, outPath string) (R
 	res.OutPath = outPath
 
 	var sb strings.Builder
-	for _, blk := range snap.Blocks {
-		if blk.Kind != "prose" || len(blk.Sentences) == 0 {
+	blocks := ds.EffectiveBlocks(snap)
+	chapRestructured := len(ds.BlockOrder) > 0
+	origByID := map[string]DocBlock{}
+	for _, ob := range snap.Blocks {
+		origByID[ob.ID] = ob
+	}
+	for _, blk := range blocks {
+		curSents := ds.BlockSentences(blk)
+		if blk.Kind != "prose" || len(curSents) == 0 {
 			sb.WriteString(blk.Raw)
 			sb.WriteString(blk.Separator)
 			continue
 		}
-		rebuiltSents := make([]string, len(blk.Sentences))
-		for i, s := range blk.Sentences {
+		origBlk, hasOrig := origByID[blk.ID]
+		restructured := chapRestructured || !hasOrig || len(curSents) != len(origBlk.Sentences)
+		rebuiltSents := make([]string, len(curSents))
+		for i, s := range curSents {
 			res.TotalSents++
 			txt := s.Text
 			if st, ok := ds.States[s.ID]; ok {
@@ -44,7 +53,7 @@ func RebuildChapter(snap *ChapterSnapshot, ds *DecisionStore, outPath string) (R
 					}
 				}
 			}
-			if txt != s.Text {
+			if restructured || i >= len(origBlk.Sentences) || txt != origBlk.Sentences[i].Text {
 				res.ChangedSents++
 			}
 			rebuiltSents[i] = txt
@@ -73,8 +82,47 @@ func RebuildChapter(snap *ChapterSnapshot, ds *DecisionStore, outPath string) (R
 func DiffSummary(snap *ChapterSnapshot, ds *DecisionStore) string {
 	var sb strings.Builder
 	changed := 0
-	for _, blk := range snap.Blocks {
-		for _, s := range blk.Sentences {
+	if len(ds.BlockOrder) > 0 {
+		origProse := 0
+		for _, ob := range snap.Blocks {
+			if ob.Kind == "prose" && len(ob.Sentences) > 0 {
+				origProse++
+			}
+		}
+		newProse := 0
+		for _, nb := range ds.BlockOrder {
+			if nb.Kind == "prose" && len(ds.BlockSentences(nb)) > 0 {
+				newProse++
+			}
+		}
+		fmt.Fprintf(&sb, "[chapter] restructured paragraphs (%d -> %d prose blocks)\n\n", origProse, newProse)
+		changed++
+	}
+	for _, blk := range ds.EffectiveBlocks(snap) {
+		curSents := ds.BlockSentences(blk)
+		if bs, ok := ds.BlockStates[blk.ID]; ok && len(bs.Sentences) > 0 {
+			origTexts := make([]string, len(blk.Sentences))
+			for i, s := range blk.Sentences {
+				origTexts[i] = s.Text
+			}
+			newTexts := make([]string, len(curSents))
+			for i, s := range curSents {
+				t := s.Text
+				if st, ok := ds.States[s.ID]; ok && st.CurrentText != "" {
+					t = st.CurrentText
+				}
+				newTexts[i] = t
+			}
+			origPara := strings.Join(origTexts, " ")
+			newPara := strings.Join(newTexts, " ")
+			if newPara != origPara {
+				changed++
+				fmt.Fprintf(&sb, "[%s] (paragraph edit: %d -> %d sentences)\n  - %s\n  + %s\n\n",
+					blk.ID, len(origTexts), len(newTexts), origPara, newPara)
+			}
+			continue
+		}
+		for _, s := range curSents {
 			st, ok := ds.States[s.ID]
 			if !ok || st.CurrentText == "" || st.CurrentText == s.Text {
 				continue

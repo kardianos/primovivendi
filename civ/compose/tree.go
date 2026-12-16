@@ -26,9 +26,11 @@ type DecisionNode struct {
 	SentID          string               `json:"sent_id"`
 	Pass            int                  `json:"pass"`
 	Direction       string               `json:"direction"` // "backward", "forward", "loop"
-	Action          string               `json:"action"`    // "init", "hover", "select_structure", "select_word", "deselect_word", "lock_phrase", "unlock_phrase", "manual_rewrite", "accept", "keep_as_is", "reject", "pin_anchor", "settle"
+	Action          string               `json:"action"` // "init", "hover", "select_structure", "select_word", "deselect_word", "lock_phrase", "unlock_phrase", "manual_rewrite", "rewrite_paragraph", "restructure_chapter", "accept", "keep_as_is", "reject", "pin_anchor", "settle", "accept_paragraph"
 	Text            string               `json:"text"`
 	TextHash        string               `json:"text_hash"`
+	Sentences       []string             `json:"sentences,omitempty"` // populated for paragraph-level rewrite_paragraph ops (merge/split/reorder/direct edit)
+	Blocks          []ChapterBlockSpec   `json:"blocks,omitempty"`    // populated for chapter-level restructure_chapter ops (split/merge/reorder paragraphs)
 	StructID        string               `json:"struct_id,omitempty"`
 	WordSwaps       map[int]string       `json:"word_swaps,omitempty"`
 	Locks           []linear.SpanLock    `json:"locks"`
@@ -70,13 +72,28 @@ type SentenceState struct {
 	History     []string // node IDs along this sentence's decision tree
 }
 
-// BlockState tracks paragraph-level completion (sealed via accept_paragraph).
+// ChapterBlockSpec serializes one markdown block inside a chapter-level
+// restructure_chapter op (paragraph split, merge, or reorder).
+type ChapterBlockSpec struct {
+	ID        string   `json:"id"`
+	Kind      string   `json:"kind"` // "heading", "prose", "raw"
+	Heading   string   `json:"heading,omitempty"`
+	Raw       string   `json:"raw,omitempty"`
+	Separator string   `json:"separator"`
+	Sentences []string `json:"sentences,omitempty"`
+}
+
+// BlockState tracks paragraph-level completion (sealed via accept_paragraph)
+// and optional restructured sentence lists from Paragraph Mode (rewrite_paragraph).
 type BlockState struct {
 	BlockID         string
 	Status          string // "open", "completed"
 	CompletedAt     time.Time
 	ParagraphText   string
 	OverriddenSeams []string
+	Rev             int            // incremented on each rewrite_paragraph op
+	Sentences       []SnapSentence // overrides snapshot blk.Sentences when non-empty
+	PrevSentences   [][]string     // undo stack of prior sentence-text slices for this block
 }
 
 // EtymBias controls lexical stratum scoring: boosting Anglo-Saxon (Old English)
@@ -114,6 +131,9 @@ type DecisionStore struct {
 	ByID        map[string]*DecisionNode
 	States      map[string]*SentenceState
 	BlockStates map[string]*BlockState
+	BlockOrder  []DocBlock   // overrides snapshot Blocks when restructure_chapter ops have run
+	PrevBlocks  [][]DocBlock // undo stack of prior effective block layouts
+	ChapterRev  int          // incremented on each restructure_chapter op
 	Glossary    []string      // global "set phrases" preserved across the book
 	Weights     WeightProfile // global boosted & de-weighted words/phrases + etymology bias
 }
@@ -168,6 +188,31 @@ func OpenDecisionStore(stateDir, chapter string, snap *ChapterSnapshot) (*Decisi
 		}
 	}
 	return ds, nil
+}
+
+// EffectiveBlocks returns the active block layout for the chapter — either
+// the restructured block list from Chapter Mode (restructure_chapter) or the
+// immutable snapshot blocks when untouched.
+func (ds *DecisionStore) EffectiveBlocks(snap *ChapterSnapshot) []DocBlock {
+	if ds != nil && len(ds.BlockOrder) > 0 {
+		return ds.BlockOrder
+	}
+	if snap != nil {
+		return snap.Blocks
+	}
+	return nil
+}
+
+// BlockSentences returns the active sentence list for a prose block — either
+// the restructured list from Paragraph Mode (rewrite_paragraph) or the frozen
+// snapshot sentences when untouched.
+func (ds *DecisionStore) BlockSentences(blk DocBlock) []SnapSentence {
+	if ds != nil {
+		if bs, ok := ds.BlockStates[blk.ID]; ok && len(bs.Sentences) > 0 {
+			return bs.Sentences
+		}
+	}
+	return blk.Sentences
 }
 
 func (ds *DecisionStore) logPath() string {
@@ -383,6 +428,177 @@ func (ds *DecisionStore) applyNode(n DecisionNode) {
 		bs.CompletedAt = n.CreatedAt
 		bs.ParagraphText = n.Text
 		bs.OverriddenSeams = append([]string(nil), n.OverriddenSeams...)
+		return
+	}
+
+	// Paragraph-level multi-sentence restructure or direct edit (merge, split,
+	// reorder, de-echo, prune, or direct multi-sentence rewrite).
+	if n.Action == "rewrite_paragraph" && n.BlockID != "" && len(n.Sentences) > 0 {
+		bs, ok := ds.BlockStates[n.BlockID]
+		if !ok {
+			bs = &BlockState{BlockID: n.BlockID}
+			ds.BlockStates[n.BlockID] = bs
+		}
+		// Capture existing sentences (by text) so unchanged sentences preserve
+		// their accepted/settled status and phrase locks across paragraph ops.
+		oldByText := map[string]*SentenceState{}
+		var prevTexts []string
+		for _, ss := range bs.Sentences {
+			if st, ok := ds.States[ss.ID]; ok {
+				txt := st.CurrentText
+				if txt == "" {
+					txt = ss.Text
+				}
+				prevTexts = append(prevTexts, txt)
+				if _, seen := oldByText[txt]; !seen {
+					oldByText[txt] = st
+				}
+			} else {
+				prevTexts = append(prevTexts, ss.Text)
+			}
+		}
+		if len(prevTexts) == 0 {
+			// First restructure on this block: scan initial snapshot states for this block prefix.
+			prefix := ds.Chapter + ":" + n.BlockID + ":"
+			for id, st := range ds.States {
+				if strings.HasPrefix(id, prefix) {
+					txt := st.CurrentText
+					if txt == "" {
+						txt = st.BaseText
+					}
+					if _, seen := oldByText[txt]; !seen {
+						oldByText[txt] = st
+					}
+				}
+			}
+		}
+		if len(prevTexts) > 0 {
+			bs.PrevSentences = append(bs.PrevSentences, prevTexts)
+		}
+
+		bs.Rev++
+		bs.Status = "open"
+		newSents := make([]SnapSentence, 0, len(n.Sentences))
+		for i, raw := range n.Sentences {
+			txt := strings.TrimSpace(raw)
+			if txt == "" {
+				continue
+			}
+			id := fmt.Sprintf("%s:%s:r%ds%02d", ds.Chapter, n.BlockID, bs.Rev, i+1)
+			newSents = append(newSents, SnapSentence{
+				ID:      id,
+				BlockID: n.BlockID,
+				Index:   i,
+				Text:    txt,
+				Hash:    sha256Hex(txt),
+			})
+			st := &SentenceState{
+				SentID:      id,
+				HeadNodeID:  n.ID,
+				Status:      "rewritten",
+				BaseText:    txt,
+				CurrentText: txt,
+				StructID:    "as_is",
+				WordSwaps:   map[int]string{},
+				Pass:        n.Pass,
+				History:     []string{n.ID},
+			}
+			if prev, matched := oldByText[txt]; matched {
+				st.Status = prev.Status
+				if len(prev.Locks) > 0 {
+					st.Locks = append([]linear.SpanLock(nil), prev.Locks...)
+				}
+			}
+			ds.States[id] = st
+		}
+		if len(newSents) > 0 {
+			bs.Sentences = newSents
+			bs.ParagraphText = strings.Join(n.Sentences, " ")
+		}
+		return
+	}
+
+	// Chapter-level paragraph restructure (split, merge, or reorder paragraphs).
+	if n.Action == "restructure_chapter" && len(n.Blocks) > 0 {
+		if len(ds.BlockOrder) > 0 {
+			cp := make([]DocBlock, len(ds.BlockOrder))
+			copy(cp, ds.BlockOrder)
+			ds.PrevBlocks = append(ds.PrevBlocks, cp)
+		}
+		// Index existing sentence states by text so untouched sentences keep status & locks.
+		oldByText := map[string]*SentenceState{}
+		for _, st := range ds.States {
+			txt := st.CurrentText
+			if txt == "" {
+				txt = st.BaseText
+			}
+			if txt == "" {
+				continue
+			}
+			if prev, ok := oldByText[txt]; !ok || (isSentenceAccepted(st) && !isSentenceAccepted(prev)) {
+				oldByText[txt] = st
+			}
+		}
+
+		ds.ChapterRev++
+		newOrder := make([]DocBlock, 0, len(n.Blocks))
+		for _, spec := range n.Blocks {
+			blk := DocBlock{
+				ID:        spec.ID,
+				Kind:      spec.Kind,
+				Heading:   spec.Heading,
+				Raw:       spec.Raw,
+				Separator: spec.Separator,
+			}
+			if spec.Kind == "prose" {
+				sents := make([]SnapSentence, 0, len(spec.Sentences))
+				for j, raw := range spec.Sentences {
+					txt := strings.TrimSpace(raw)
+					if txt == "" {
+						continue
+					}
+					id := fmt.Sprintf("%s:%s:c%ds%02d", ds.Chapter, spec.ID, ds.ChapterRev, j+1)
+					sents = append(sents, SnapSentence{
+						ID:      id,
+						BlockID: spec.ID,
+						Index:   j,
+						Text:    txt,
+						Hash:    sha256Hex(txt),
+					})
+					st := &SentenceState{
+						SentID:      id,
+						HeadNodeID:  n.ID,
+						Status:      "open",
+						BaseText:    txt,
+						CurrentText: txt,
+						StructID:    "as_is",
+						WordSwaps:   map[int]string{},
+						Pass:        n.Pass,
+						History:     []string{n.ID},
+					}
+					if prev, matched := oldByText[txt]; matched {
+						st.Status = prev.Status
+						if len(prev.Locks) > 0 {
+							st.Locks = append([]linear.SpanLock(nil), prev.Locks...)
+						}
+					}
+					ds.States[id] = st
+				}
+				blk.Sentences = sents
+				blk.Raw = strings.Join(spec.Sentences, " ")
+				bs, ok := ds.BlockStates[spec.ID]
+				if !ok {
+					bs = &BlockState{BlockID: spec.ID, Status: "open"}
+					ds.BlockStates[spec.ID] = bs
+				}
+				// Clear per-block sentence override since the block now carries its fresh list.
+				bs.Sentences = nil
+				bs.PrevSentences = nil
+				bs.ParagraphText = blk.Raw
+			}
+			newOrder = append(newOrder, blk)
+		}
+		ds.BlockOrder = newOrder
 		return
 	}
 

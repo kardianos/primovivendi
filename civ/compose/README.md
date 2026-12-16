@@ -82,6 +82,8 @@ Switch between all three graph views at any time using the top bar or keys `1`, 
 * **1. Lattice** *(default)* — Structural options strip across the top; sentence tokens/phrases arranged left-to-right as columns with WordNet alternatives fanned vertically below each unlocked content word.
 * **2. Diagram** — Dependency syntax tree with curved Bezier arcs between heads and dependents; click any node to inspect its lexical alternatives in the drawer below, or double-click to lock/unlock it.
 * **3. Hybrid** — Compact dependency syntax diagram above + horizontal word-option lattice below.
+* **4. Paragraph** — Paragraph / multi-sentence evaluation and editing mode (`4`): 5 clickable paragraph-level banded gauges (**Flow**, **Rhythm**, **Economy**, **Grounding**, **Mechanics**), sentence cards with integrated 3-state range checkboxes (`S1`, `S1–S2`, or `All`) and inter-sentence seam strips, deterministic hover-previewable structural suggestions (anaphoric merge, clause split, paired cross-sentence de-echo, inductive/deductive reorder, setup trim), and a live-scored direct multi-sentence editor on the right pane (matching Sentence Mode's editor location) with `Undo Para Edit` and one-click `Lattice →` zoom.
+* **5. Chapter** — Whole-chapter evaluation and architecture editor (`5`): 5 clickable chapter-level banded gauges (**Flow**, **Pacing**, **Redundancy**, **Grounding**, **Mechanics**), chapter-level suggestions (stub merges, dense paragraph splits, reprise pairs, weak inter-paragraph seams), recurring concept arc, and an interactive paragraph heatmap supporting **split paragraph at any sentence**, **merge adjacent paragraphs**, **reorder paragraphs (`↑`/`↓`)**, **Undo Chapter Edit**, and one-click zoom into **Paragraph** or **Lattice** mode.
 
 ### Hover, Select Phrases, Scroll, Lock, Rewrite
 * **Horizontal scrolling** — Use the **◀ / draggable scrollbar slider / ▶** right beneath the Word Lattice (and Dependency Diagram), or press **Left / Right** arrows when not typing.
@@ -97,6 +99,7 @@ Switch between all three graph views at any time using the top bar or keys `1`, 
 * **Click** a structural card, phrase option, or word option to select/deselect it and immediately recompose downstream scores and `a`/`an` agreement.
 * **Lock ("set phrase")** — Double-click a word column header (or diagram node), select a multi-word span and click **Lock Phrase** / **Lock Global**, or add a phrase under **Global Set Phrases** in the right pane to protect it across the entire book.
 * **Manual Rewrite** — Edit the text in the **Rewrite base** box and press **Use Rewrite as Base (`Ctrl+Enter`)** to re-diagram your rewrite and explore fresh structural/word options from it.
+* **Guided Regenerate (`G`)** — Open **Regenerate** in the right pane (works for the active sentence in Lattice/Diagram/Hybrid mode, or any selected `S1` / `S1–S2` / `All` span in Paragraph mode). Enter your background/intent note and click **Generate 3 Angles**. `compose` calls xAI's Responses API (`/v1/responses`, default `grok-4.7`, configurable via `-gen-model` / `-gen-url` or `CIV_GEN_MODEL` / `CIV_GEN_URL`; reads `XAI_API_KEY`, `GROK_API_KEY`, or gitignored `civ/.xaikey`) with automatic prompt caching (`prompt_cache_key` + `x-grok-conv-id`), your preceding edited paragraphs, recent accepted edits for voice calibration, active locks/weights, and `compose`'s local **`score_prose`** function tool so Grok inspects real local scores and self-edits via `previous_response_id` before presenting 3 scored candidates with live hover-preview on the 5 gauges, **Load in Editor**, and one-click **Adopt**.
 
 ### Keyboard Shortcuts (when not typing in a text field)
 
@@ -108,6 +111,7 @@ Switch between all three graph views at any time using the top bar or keys `1`, 
 | `N` / `P` | Next / Previous paragraph |
 | `Left` / `Right` | Scroll Word Lattice or Diagram horizontally |
 | `D` | Pull up inline WordNet + OED definition for hovered/selected word |
+| `G` | Toggle Guided Regenerate drawer (Sentence or selected Paragraph span) |
 | `Esc` | Clear active multi-word phrase selection (or close Definitions panel) |
 | `A` | Accept (or pin landing anchor in Backward Pass) and advance |
 | `Shift+A` | Accept entire paragraph (`✓`) & advance to next paragraph |

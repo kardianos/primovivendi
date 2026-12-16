@@ -78,7 +78,7 @@ func (c *composeState) jumpHoriz(ctrl *basic.ScrollController, pos *basic.Scroll
 }
 
 func (c *composeState) typing() bool {
-	return c.s.RewriteFocus || c.s.LockFocus || c.s.CustomPhraseFocus || c.s.PhraseSearchFocus || c.s.WeightFocus || c.s.DefFocus
+	return c.s.RewriteFocus || c.s.LockFocus || c.s.CustomPhraseFocus || c.s.PhraseSearchFocus || c.s.WeightFocus || c.s.DefFocus || c.s.ParaDraftFocus || c.s.RegenBgFocus || c.s.RegenModelFocus
 }
 
 func (c *composeState) scrollHoriz(delta float64) {
@@ -122,9 +122,27 @@ func (c *composeState) shortcuts() []interact.Action {
 		})
 	}
 	if !c.typing() {
-		add(input.Key1, 0, c.ui(func() { c.s.View = ViewLattice }))
-		add(input.Key2, 0, c.ui(func() { c.s.View = ViewDiagram }))
-		add(input.Key3, 0, c.ui(func() { c.s.View = ViewHybrid }))
+		setSentView := func(vm ViewMode) {
+			c.s.View = vm
+			if strings.HasPrefix(c.s.DetailActive, "para_") || strings.HasPrefix(c.s.DetailActive, "chap_") {
+				c.s.CloseAllDetails()
+			}
+		}
+		add(input.Key1, 0, c.ui(func() { setSentView(ViewLattice) }))
+		add(input.Key2, 0, c.ui(func() { setSentView(ViewDiagram) }))
+		add(input.Key3, 0, c.ui(func() { setSentView(ViewHybrid) }))
+		add(input.Key4, 0, c.ui(func() {
+			if strings.HasPrefix(c.s.DetailActive, "chap_") {
+				c.s.CloseAllDetails()
+			}
+			c.s.EnterParagraphMode()
+		}))
+		add(input.Key5, 0, c.ui(func() {
+			if strings.HasPrefix(c.s.DetailActive, "para_") {
+				c.s.CloseAllDetails()
+			}
+			c.s.EnterChapterMode()
+		}))
 		add(input.KeyJ, 0, c.ui(c.s.NextSentence))
 		add(input.KeyK, 0, c.ui(c.s.PrevSentence))
 		add(input.KeyN, 0, c.ui(c.s.NextParagraph))
@@ -139,15 +157,26 @@ func (c *composeState) shortcuts() []interact.Action {
 		add(input.KeyLeft, 0, c.ui(func() { c.scrollHoriz(-220) }))
 		add(input.KeyRight, 0, c.ui(func() { c.scrollHoriz(220) }))
 		add(input.KeyD, 0, c.ui(c.s.DefineCurrent))
+		add(input.KeyG, 0, c.ui(c.s.ToggleRegenerate))
 	}
 	add(input.KeyEscape, 0, c.ui(func() {
-		if c.s.HasSelection() {
+		if c.s.View == ViewChapter && c.s.HasChapterPreviews() {
+			c.s.ClearChapterPreviews()
+		} else if c.s.View == ViewParagraph && c.s.ParaHoverOptID != "" {
+			c.s.ClearParaHover()
+		} else if c.s.HasSelection() {
 			c.s.ClearSelection()
 		} else if c.s.DetailActive != "" {
 			c.s.CloseAllDetails()
 		}
 	}))
-	add(input.KeyEnter, input.ModControl, c.ui(func() { c.s.ApplyManualRewrite(c.s.RewriteDraft) }))
+	add(input.KeyEnter, input.ModControl, c.ui(func() {
+		if c.s.View == ViewParagraph {
+			c.s.ApplyParaDraft()
+		} else {
+			c.s.ApplyManualRewrite(c.s.RewriteDraft)
+		}
+	}))
 	return out
 }
 
@@ -168,7 +197,25 @@ func (c *composeState) topBar(th *theme.Theme, muted text.Style) gowaku.Widget {
 		if c.s.View == vm {
 			st = control.ButtonPrimary
 		}
-		return c.btn(label, st, c.ui(func() { c.s.View = vm }))
+		return c.btn(label, st, c.ui(func() {
+			switch vm {
+			case ViewParagraph:
+				if strings.HasPrefix(c.s.DetailActive, "chap_") {
+					c.s.CloseAllDetails()
+				}
+				c.s.EnterParagraphMode()
+			case ViewChapter:
+				if strings.HasPrefix(c.s.DetailActive, "para_") {
+					c.s.CloseAllDetails()
+				}
+				c.s.EnterChapterMode()
+			default:
+				c.s.View = vm
+				if strings.HasPrefix(c.s.DetailActive, "para_") || strings.HasPrefix(c.s.DetailActive, "chap_") {
+					c.s.CloseAllDetails()
+				}
+			}
+		}))
 	}
 	return basic.Container{
 		Color:   th.Color.Sidebar,
@@ -185,6 +232,8 @@ func (c *composeState) topBar(th *theme.Theme, muted text.Style) gowaku.Widget {
 			viewBtn("1. Lattice", ViewLattice),
 			viewBtn("2. Diagram", ViewDiagram),
 			viewBtn("3. Hybrid", ViewHybrid),
+			viewBtn("4. Paragraph", ViewParagraph),
+			viewBtn("5. Chapter", ViewChapter),
 			basic.Expanded{Child: basic.SizedBox{}},
 			c.btn("Define (D)", func() control.ButtonStyle {
 				if c.s.DetailActive == "definitions" {
@@ -227,16 +276,22 @@ func (c *composeState) navPane(th *theme.Theme, muted text.Style) gowaku.Widget 
 			if i < 0 || i >= len(c.s.ProseBlocks) {
 				return basic.SizedBox{}
 			}
-			blk := c.s.Snapshot.Blocks[c.s.ProseBlocks[i]]
+			blocks := c.s.Store.EffectiveBlocks(c.s.Snapshot)
+			blk := blocks[c.s.ProseBlocks[i]]
+			blkSents := c.s.Store.BlockSentences(blk)
 			done := 0
-			for _, ss := range blk.Sentences {
+			for _, ss := range blkSents {
 				if st, ok := c.s.Store.States[ss.ID]; ok && st.Status != "open" {
 					done++
 				}
 			}
 			preview := ""
-			if len(blk.Sentences) > 0 {
-				preview = truncUI(blk.Sentences[0].Text, 44)
+			if len(blkSents) > 0 {
+				t0 := blkSents[0].Text
+				if st, ok := c.s.Store.States[blkSents[0].ID]; ok && st.CurrentText != "" {
+					t0 = st.CurrentText
+				}
+				preview = truncUI(t0, 44)
 			}
 			return interact.Pressable{
 				Label:   blk.ID,
@@ -258,7 +313,7 @@ func (c *composeState) navPane(th *theme.Theme, muted text.Style) gowaku.Widget 
 						Padding: geom.Insets{Left: 8, Right: 8, Top: 5, Bottom: 5},
 						Child: basic.Column{Size: layout.MainMin, Cross: layout.CrossStretch, Spacing: 2, Children: []gowaku.Widget{
 							basic.Text{
-								Content: fmt.Sprintf("%sP%d · %s (%d/%d)", prefix, i+1, truncUI(blk.Heading, 17), done, len(blk.Sentences)),
+								Content: fmt.Sprintf("%sP%d · %s (%d/%d)", prefix, i+1, truncUI(blk.Heading, 17), done, len(blkSents)),
 								Style:   text.Style{Size: szSmall, Weight: 700, Color: th.Color.Ink},
 							},
 							basic.Text{Content: preview, Style: text.Style{Size: szTiny, Color: th.Color.Ink2}},
@@ -283,6 +338,12 @@ func (c *composeState) navPane(th *theme.Theme, muted text.Style) gowaku.Widget 
 }
 
 func (c *composeState) workspacePane(th *theme.Theme, body, muted text.Style) gowaku.Widget {
+	if c.s.View == ViewChapter {
+		return c.chapterWorkspacePane(th, body, muted)
+	}
+	if c.s.View == ViewParagraph {
+		return c.paragraphWorkspacePane(th, body, muted)
+	}
 	if c.s.Plan == nil {
 		return basic.Center{Child: basic.Text{Content: "No prose sentence selected.", Style: muted}}
 	}
@@ -583,11 +644,12 @@ func (c *composeState) paragraphPreviewCard(th *theme.Theme, body, muted text.St
 		seamSet[sm.SentIdx] = true
 	}
 	if blk != nil {
-		for i, ss := range blk.Sentences {
+		blkSents := c.s.ActiveBlockSentences()
+		for i, ss := range blkSents {
 			i := i
 			st := c.s.Store.States[ss.ID]
 			lbl := fmt.Sprintf("S%d", i+1)
-			if i == len(blk.Sentences)-1 {
+			if i == len(blkSents)-1 {
 				lbl += "★"
 			}
 			if seamSet[i] {
@@ -628,7 +690,7 @@ func (c *composeState) paragraphPreviewCard(th *theme.Theme, body, muted text.St
 			)},
 			StableHeightBox{
 				Locked:   c.s.HoverKind != "",
-				ExtraPad: 22,
+				ExtraPad: 44,
 				Child:    basic.RichText{Style: body, Spans: spans},
 			},
 			basic.Text{Content: goalLine, Style: text.Style{Size: szSmall, Weight: 600, Color: th.Color.Accent, MaxLines: 1}},
@@ -1254,7 +1316,7 @@ func (c *composeState) diagramView(th *theme.Theme, muted text.Style, compact bo
 }
 
 func (c *composeState) inspectorPane(th *theme.Theme, body, muted text.Style) gowaku.Widget {
-	if c.s.Plan == nil {
+	if c.s.Plan == nil && c.s.ParaEval == nil && c.s.ChapEval == nil {
 		return basic.SizedBox{}
 	}
 	// Full right-pane expanded mode for the Unified Details drawer (⤢ / ⤡).
@@ -1263,6 +1325,12 @@ func (c *composeState) inspectorPane(th *theme.Theme, body, muted text.Style) go
 			Insets: geom.Insets{Left: 8, Right: 10, Top: 8, Bottom: 8},
 			Child:  c.unifiedDetailsPanel(th, body, muted),
 		}
+	}
+	if c.s.View == ViewChapter {
+		return c.chapterRightPane(th, body, muted)
+	}
+	if c.s.View == ViewParagraph {
+		return c.paragraphRightPane(th, body, muted)
 	}
 
 	_, st := c.s.ActiveSentence()
@@ -1301,6 +1369,7 @@ func (c *composeState) inspectorPane(th *theme.Theme, body, muted text.Style) go
 	}
 
 	detailLaunchers := basic.Wrap{Spacing: 4, RunSpacing: 3, Children: []gowaku.Widget{
+		c.btn("Regenerate (G)", pillStyle("regenerate", false), c.ui(c.s.ToggleRegenerate)),
 		c.btn(fmt.Sprintf("Diagnostics (%d)", diagCount), pillStyle("diagnostics", diagCount > 0 && (fb.Spelling.Tier == BandLow || fb.Grammar.Tier == BandLow)), c.ui(func() { c.s.ToggleDetail("diagnostics") })),
 		c.btn(fmt.Sprintf("Seams (%d)", len(c.s.Seams)), pillStyle("seams", len(c.s.Seams) > 0), c.ui(func() { c.s.ToggleDetail("seams") })),
 		c.btn("Define (D)", pillStyle("definitions", false), c.ui(c.s.ToggleDefOpen)),

@@ -59,6 +59,8 @@ Commands:
                    -chapter NAME          chapter to open (e.g. ch01 or 01_ch01)
                    -view MODE             initial graph view: lattice | diagram | hybrid
                    -oed-dir DIR           override local OED DICT directory (auto-discovered from GoldenDict / /usr/share/oad)
+                   -gen-url URL           override AI regenerate endpoint (default https://api.x.ai/v1/responses or CIV_GEN_URL)
+                   -gen-model NAME        override AI regenerate model (default grok-4.7 or CIV_GEN_MODEL)
                    -corenlp-server        use a local StanfordCoreNLPServer for rewrite re-parsing instead
                                           of the pure-Go parser / fallback (opt-in)
                    -profile PATH          periodically write span timing & slow-call profiler log to PATH
@@ -79,6 +81,7 @@ GUI Keyboard Shortcuts (when not typing in a text field):
   N / P          Next / Previous paragraph
   Left / Right   Scroll Word Lattice or Dependency Diagram horizontally
   D              Define hovered/selected word inline (WordNet 3.1 + local OED)
+  G              Toggle Guided Regenerate panel (Grok Responses API + local score_prose tool)
   Esc            Clear active multi-word phrase selection (or close Definitions)
   A / S / R      Accept / Keep As Is / Reject (reset to base)
   Shift+A        Accept entire paragraph (mark settled/completed) & advance to next paragraph
@@ -150,6 +153,8 @@ func cmdUI(args []string) error {
 	chapFlag := fs.String("chapter", "", "chapter to open (e.g. ch01 or 01_ch01)")
 	viewFlag := fs.String("view", "lattice", "initial graph view: lattice | diagram | hybrid")
 	oedFlag := fs.String("oed-dir", "", "override local OED DICT directory (oed.index + oed.dict)")
+	genURLFlag := fs.String("gen-url", "", "override AI regenerate endpoint (default https://api.x.ai/v1/responses or CIV_GEN_URL)")
+	genModelFlag := fs.String("gen-model", "", "override AI regenerate model (default grok-4.7 or CIV_GEN_MODEL)")
 	corenlpFlag := fs.Bool("corenlp-server", false, "opt in to the local StanfordCoreNLPServer for re-parsing instead of the pure-Go parser")
 	profileFlag := fs.String("profile", "", "write periodic span profiling report to this file path")
 	profileInt := fs.Duration("profile-interval", 5*time.Second, "interval between periodic profiler flushes")
@@ -177,6 +182,15 @@ func cmdUI(args []string) error {
 		return err
 	}
 	defer eng.Close()
+	if *genURLFlag != "" {
+		eng.GenCfg.Endpoint = strings.TrimSpace(*genURLFlag)
+		if eng.GenCfg.APIKey == "" {
+			eng.GenCfg.APIKey, eng.GenCfg.APIKeySource = resolveGenAPIKey(root, eng.GenCfg.Endpoint)
+		}
+	}
+	if *genModelFlag != "" {
+		eng.GenCfg.Model = strings.TrimSpace(*genModelFlag)
+	}
 	if *oedFlag != "" {
 		oed, err := lexicon.OpenOED(*oedFlag)
 		if err != nil {
@@ -210,6 +224,10 @@ func cmdUI(args []string) error {
 		sess.View = ViewDiagram
 	case "hybrid":
 		sess.View = ViewHybrid
+	case "paragraph", "para":
+		sess.EnterParagraphMode()
+	case "chapter", "chap":
+		sess.EnterChapterMode()
 	default:
 		sess.View = ViewLattice
 	}
